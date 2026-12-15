@@ -6,6 +6,7 @@ __pycache__/
 # Local datasets, model outputs and figures
 data/
 xenium_data/
+figure/
 figures/
 figs/
 *.npy
@@ -33,6 +34,12 @@ figs/
 *.key
 *.pptx
 /3d_bee_brains/*.html
+
+*.log
+*.zip
+.ipynb_checkpoints/
+.claude/
+.codex
 
 # Downloaded utilities
 /3d_bee_brains/rclone-*-linux-amd64*
