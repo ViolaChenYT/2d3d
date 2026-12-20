@@ -14,7 +14,7 @@ from pathlib import Path
 import anndata as ad
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_DATA_DIR = Path("/Users/yc1709/Documents/2d3d/3d_bee_brains/xenium_data")
+DEFAULT_DATA_DIR = BASE_DIR.parents[1] / "3d_bee_brains" / "xenium_data"
 DEFAULT_FIGURE_DIR = BASE_DIR / "figure"
 DEFAULT_OUTPUT_DATA_DIR = BASE_DIR / "data"
 DEFAULT_IMAGE_KEY = "image"
