@@ -14,7 +14,7 @@ import numpy as np
 from scipy.interpolate import RBFInterpolator
 from scipy.ndimage import map_coordinates
 
-BASE = "/n/fs/ragr-data/users/hz7140/multimodal_alignment/2d3d/0415-test0"
+BASE = os.path.dirname(os.path.abspath(__file__))
 FIG_DIR = os.path.join(BASE, "figure")
 DATA_DIR = os.path.join(BASE, "data")
 os.makedirs(FIG_DIR, exist_ok=True)

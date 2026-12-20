@@ -1,0 +1,290 @@
+% Default: annotated reading copy. To typeset only the paper text, run twice:
+% pdflatex -jobname=paper '\def\PaperOnly{1}\input{registration_methods.tex}'
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=.92in,top=.93in,bottom=.91in,headheight=15pt,headsep=14pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,amssymb,booktabs,graphicx,xcolor,microtype,fancyhdr,titlesec}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={Registering a Xenium section to a microCT volume}}
+\newif\ifnotes
+\ifdefined\PaperOnly\notesfalse\else\notestrue\fi
+\definecolor{notegray}{gray}{.36}
+\definecolor{linegray}{gray}{.78}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt plus 1pt}
+\setlength{\emergencystretch}{1em}
+\raggedbottom
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\sffamily Xenium \enspace/\enspace microCT}
+\fancyhead[R]{\small\sffamily \ifnotes Methods with reading notes\else Registration methods\fi}
+\fancyfoot[L]{\footnotesize\sffamily Section 0040243-3B \quad\textperiodcentered\quad 20 December 2026}
+\fancyfoot[R]{\sffamily\small\thepage}
+\renewcommand{\headrulewidth}{.35pt}
+\titleformat{\section}{\sffamily\bfseries\LARGE}{\thesection}{.6em}{}
+\titleformat{\subsection}{\sffamily\bfseries\large}{}{0pt}{}
+\titlespacing*{\section}{0pt}{12pt}{5pt}
+\titlespacing*{\subsection}{0pt}{10pt}{2pt}
+\newcommand{\topic}[1]{\ifnotes\clearpage\fi\section{#1}}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\note}[2]{\ifnotes\par\addvspace{8pt}\noindent
+  \begin{minipage}{\linewidth}
+  \color{linegray}\hrule height .55pt\vspace{5pt}
+  \color{notegray}\sffamily\small\raggedright
+  \textbf{#1}\par\vspace{2pt}#2
+  \end{minipage}\par\addvspace{4pt}\fi}
+\newcommand{\norm}[1]{\left\lVert#1\right\rVert}
+\newcommand{\avg}{\operatorname{mean}}
+\newcommand{\M}{\mathcal M}
+\newcommand{\bv}[1]{\mathbf{#1}}
+\begin{document}
+{\sffamily\bfseries\fontsize{23}{27}\selectfont Registering a Xenium section\\to a microCT volume\par}
+\section{From a section to a sampling surface}
+We registered a two-dimensional Xenium section to a microCT volume from a different bee. For section 0040243-3B, we initialized a coordinate network with the fourth candidate from a wide search using the fast Fourier transform (FFT). We call this initialization FFT4. We optimized the surface for 200 updates with 70\% warped Edge MIND, 30\% standardized intensity error and two geometric penalties. Edge MIND compares local edge patterns using a modality-independent neighbourhood descriptor.
+
+Let $X$ denote the Xenium channel average and $V$ the CT volume. The image domain $\Omega$ contains all zero-based pixels $p=(r,c)$, with row $r$ and column $c$. The map $\phi$ assigns each pixel three real-valued CT coordinates in row, column and depth order. The reconstructed CT image is
+\begin{equation}\label{eq:sample}
+ C_\phi(p)=\mathcal S[V]\bigl(\phi(p)\bigr).
+\end{equation}
+Here $\mathcal S$ interpolates CT intensities trilinearly. The subscript identifies the surface used for sampling. The output is $\phi$ itself, so the same map can locate cell centroids in three dimensions.
+
+\begin{center}
+\includegraphics[width=.93\linewidth]{figure/fft4_7030_stages.png}\par
+\begin{minipage}{.95\linewidth}\small
+\textbf{Figure 1.} The main 3B registration. The middle panel uses the rigid FFT4 plane. The right panel shows the learned surface. Cyan marks fixed Xenium edges and pink indicates samples outside the CT crop. Both CT panels share an intensity window.
+\end{minipage}
+\end{center}
+\note{Follow the main run}{Black text gives the paper description. Grey notes trace the code in \code{0415-test0/}. Start with \code{prepare_benchmark.inputs()}, then follow \code{run_benchmark.fit()} with \code{method='ours'}. The saved result is called \code{MJB}. Section~\ref{sec:search} separates this path from experiments used for other figures.}
+
+\topic{What specifies a rigid section?}\label{sec:plane}
+\subsection{A plane in space and an image on that plane}
+An infinite plane is determined by a unit normal $\bv n$ and a signed offset $d$ from the volume origin. A point $\bv y$ in CT coordinates lies on it when
+\begin{equation}
+ \bv n^\top\bv y=d,\qquad d=\bv n^\top\bv o .
+\end{equation}
+Here $\bv o$ is the location of the image centre in the volume. The superscript $\top$ denotes transpose, so both products are dot products. The normal has two independent angular coordinates. The offset supplies a third degree of freedom. A finite, oriented image also needs two translations within the plane and one in-plane rotation.
+
+We described the six-degree-of-freedom pose by its centre $\bv o$ and a rotation matrix $R$. Its columns form a right-handed orthonormal frame.
+\begin{equation}
+ R=[\,\bv e_r\;\;\bv e_c\;\;\bv n\,],\qquad
+ \bv n=\bv e_r\times\bv e_c .
+\end{equation}
+The unit vectors $\bv e_r$ and $\bv e_c$ point along increasing image rows and columns. Their cross product $\times$ fixes the orientation of the normal. With matched grid spacing, moving one pixel along either axis moves one voxel unit in the corresponding direction.
+
+\subsection{Expanding a pose into a grid}
+Let $H$ and $W$ be the image height and width. Centred pixel offsets $u=r-(H-1)/2$ and $v=c-(W-1)/2$ give the rigid sampling map
+\begin{equation}\label{eq:rigid}
+ \boxed{\phi_0(r,c)=\bv o+u\,\bv e_r+v\,\bv e_c.}
+\end{equation}
+The subscript $0$ denotes initialization. The image centre maps to $\bv o$ even when it falls between pixels. The spacing and angle between the two axes are fixed, so the mapping preserves distances on the image grid.
+
+\note{Why the normal alone is insufficient}{Imagine rotating a photograph on a tabletop. The table's normal and offset stay the same, but a landmark in the top left moves. Sliding the photograph also moves it. The search can enumerate parallel sections using a normal and a depth. To place a particular pixel, it must also locate the image centre and orient both axes.}
+
+\note{The same pose in three forms}{In \code{estimate_initial_pose.py}, \code{Pose.from_6dof} reads
+\code{[rx, ry, rz, row, col, depth]}. The first three entries are active rotations in radians about the fixed row, column and depth axes in that order. The last three locate the centre. Six numbers are compact for ranking and saving candidates.\\[3pt]
+\code{Pose.as_plane()} exposes the same geometry as \code{p, e1, e2, n0}. Here the code's \code{p} means the centre $\bv o$, while the paper's $p$ means a pixel. \code{plane_coords} (line 35) evaluates Eq.~\eqref{eq:rigid} for every pixel. The dense grid still has only six independent rigid parameters until the network adds displacement.}
+
+
+\note{Why use a matrix as well as angles?}{Each column of the matrix directly answers a geometric question. For example, adding $\bv e_c$ to a CT point advances one image column. Matrix multiplication composes a local tilt with the current orientation. Adding Euler angles component by component would generally give a different rotation.}
+
+\topic{Global pose estimation}\label{sec:search}
+\subsection{Rough alignment}
+We averaged the Xenium channels after $5\times5$ block downsampling. We matched tissue centroids and principal axes to CT channel 0 at TIFF depth 500, testing axis signs and scale factors. The resulting affine transform placed the section on the CT grid. We then searched for an oblique plane using a $900\times500$ reference and a $900\times500\times300$ CT crop.
+
+\note{Where the search starts}{In \code{../0414-inspects/}, \code{rough_align_xenium_to_volume.py} estimates the affine map and \code{prepare_xenium_train_input.py} crops the arrays. Depth 500 gives a rough frame. The plane recovered below can cross many depths.}
+
+\subsection{Wide search used for the 3B fit}
+The first pass combined five tilts per axis ($-18^\circ,-9^\circ,0^\circ,9^\circ,18^\circ$) into 25 frames. For each frame we searched the full projected depth range, five in-plane rotations spanning $\pm8^\circ$ and four axis-sign choices. FFT correlation accelerated the comparison of in-plane translations. We retained up to four distinct high-scoring poses per pass.
+
+The three passes used strides of 12, 6 and 3 voxels for 3B. The two finer passes searched around each retained pose, using single-axis tilts and in-plane rotation ranges of $\pm4^\circ$ and $\pm2^\circ$, respectively. The benchmark fixed the fourth final pose to reproduce the reference fit. This choice originated during development on 3B. It provides no general guarantee that rank four is optimal for other sections.
+
+\note{Where the starting pose is chosen}{In \code{estimate_initial_pose.py}, \code{initial_pose_candidates} skips the silhouette prefilter when \code{fft.wide} is true. In \code{prepare_benchmark.py}, \code{inputs()} loads \code{candidate_poses[3]} for 3B. The archive's summary fields \code{pose6d} and \code{p, e1, e2, n0} describe rank one. Reading them instead would silently change the starting plane. The 4 in FFT4 denotes the rank. All three search levels precede this choice.}
+
+\note{Separate figure studies \enspace/\enspace rigid search only}{\code{search_planes.py} compares independent wide and silhouette-seeded searches. \code{fft_layers.py} starts with ten silhouette matches and varies the Dice weight across two FFT passes. Neither supplies the reference fit.\\[4pt]
+The newer \code{top5_pose.py} tests 277 distinct normals. For each normal, the prefilter scans parallel slices, aligns the masks in the slice and ranks their intersection area divided by their union area. It keeps five seeds. FFT levels 1 and 2 then test local tilts, including diagonal ones, and retain up to four poses each. This run reports the first-ranked final plane.\\[4pt]
+In the saved 3B run the winner followed prefilter rank 5 $\to$ level 1 rank 3 $\to$ level 2 rank 1. The final rank is local to its own list. This experiment stops before deformation.}
+
+\note{How a silhouette hit becomes a full pose}{In \code{estimate_initial_pose.py}, \code{frame_from_normal} gives a temporary pair of axes. \code{pose_from_section} applies the fitted in-plane rotation and mirror choice, converts the grid shift and stack depth into a 3D centre, and recomputes the normal by cross product. Both search paths can therefore store a pose in the same six-number format.}
+
+\topic{How the search scores a pose}
+\subsection{Local self-similarity}
+We computed MIND by comparing each image with shifted copies of itself. Let $I$ be an image with one or more channels and $x$ a grid location. For each of the four one-step offsets $\delta$ (up, down, left and right), let $D_\delta(x)$ be the $3\times3$ patch average of the squared channel distance between $I$ and its shifted copy.
+\begin{equation}
+ D_\delta(x)=\frac{1}{9}\sum_{z\in\mathcal N(x)}
+       \norm{I(z)-I(z+\delta)}_2^2 .
+\end{equation}
+Here $\mathcal N(x)$ is the patch centred at $x$, $z$ indexes its sites and $\norm{\cdot}_2^2$ sums squared differences across channels. Shifts replicate border values and patch averaging pads the distance image with zeros. Write $D_{\min}$ and $\bar D$ for the minimum and mean over the four offsets at the same site. The descriptor component for offset $\delta$ is
+\begin{equation}\label{eq:mind}
+ \M_\delta(I)(x)=\exp\!\left[-\frac{D_\delta(x)-D_{\min}(x)}
+                                    {\bar D(x)+10^{-8}}\right].
+\end{equation}
+The small constant stabilizes division in flat regions. Stacking the four components gives the vector $\M(I)(x)$. The most similar direction has value one.
+
+\subsection{Masked translation search}
+For a given orientation and trial depth let $Q(x)$ be the query descriptor, $A(x+t)$ the CT descriptor at two-dimensional trial translation $t$, and $m(x)$ the binary query tissue mask. Let $N=\sum_x m(x)$ count masked sites. With $A_t(x)=A(x+t)$, the summed squared discrepancy $E(t)$ is
+\begin{align}
+ E(t)&=\sum_x m(x)\norm{Q(x)-A_t(x)}_2^2 \notag\\
+ &=\sum_x m(x)\norm{Q(x)}_2^2
+ -2\sum_x m(x)Q(x)^\top A_t(x)
+ +\sum_x m(x)\norm{A_t(x)}_2^2 .\label{eq:fft}
+\end{align}
+We set descriptors outside the CT to zero and rejected translations with less than 85\% of query tissue inside the volume. We ranked the remaining translations by $1-E(t)/(4N)$ clipped to $[0,1]$. Four is the descriptor length. The wide search used MIND alone for ranking. The support check concerns volume bounds, independent of CT tissue overlap.
+
+\note{Why expand the square?}{In \code{estimate_initial_pose.py}, \code{_fft_queries} and \code{_fft_slab} compute descriptors on intensity images. In Eq.~\eqref{eq:fft} the first sum stays constant as $t$ changes. The other two sums are correlations. \code{precompute_volume_ffts} caches the CT transforms and \code{fft_scores} computes many shifts together. Each depth and orientation still needs to be considered.}
+
+\note{What moves when a peak wins?}{In \code{fft_search}, a peak supplies a row, column and depth shift in the tilted frame. The code multiplies by the frame matrix and the current voxel stride, then adds that vector to the parent centre. The frame composed with the query rotation gives the new axes. The next pass searches around these poses.}
+
+
+\topic{From the rigid grid to a learned surface}
+\subsection{Changing the crop without moving the plane}
+We expanded the Xenium image symmetrically by 50 columns on each side. The CT crop gained 100 voxels at the low end of both the row and column axes. The table gives zero-based, half-open intervals in the aligned image and original CT, respectively.
+\begin{center}
+\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Array & Stage & Rows & Columns & Depths\\\midrule
+Xenium & Search & $[100,1000)$ & $[250,750)$ & ---\\
+Xenium & Refinement & $[100,1000)$ & $[200,800)$ & ---\\
+CT & Search & $[100,1000)$ & $[250,750)$ & $[400,700)$\\
+CT & Refinement & $[0,1013)$ & $[150,850)$ & $[400,700)$\\
+\bottomrule
+\end{tabular}
+\end{center}
+The new centre coordinates are $\bv o_{\rm fit}=\bv o_{\rm search}+(100,100,0)^\top$. The subscripts indicate the two CT origins. The rotation is unchanged. Equation~\eqref{eq:rigid} with the new centre, $H=900$ and $W=600$ gives the full initial grid.
+
+\note{Check the sign of the offset}{A point at TIFF row 120 has local row 20 in the search crop and row 120 in the expanded crop. We add 100 to its stored row. In Xenium, column 250 becomes 300, while the centre shifts from 249.5 to 299.5. Its centred offset remains 0.5, so there is no extra 50-voxel shift of the CT centre.}
+
+\subsection{Learning three coordinates per pixel}
+A multilayer perceptron $f_\theta$ with parameters $\theta$ maps two normalized image coordinates to three displacement components. It has three 64-unit hidden layers with rectified linear activations and a linear output layer initialized to zero. For 3B the network input $\tilde p$ and output map are
+\begin{align}
+ \tilde p &= (2u/899,\;2v/499)^\top, \\
+ \Delta_\theta(p)&=\operatorname{diag}(900,500,300)\,f_\theta(\tilde p),\qquad
+ \phi_\theta(p)=\phi_0(p)+\Delta_\theta(p).\label{eq:surface}
+\end{align}
+The centred offsets $u,v$ are those in Eq.~\eqref{eq:rigid}. The denominators 899 and 499 are the search height and width minus one. They preserve the original spacing of network inputs, so the new columns reach about $\pm1.20$. The diagonal matrix scales the three outputs by the original CT dimensions. The displacement $\Delta_\theta$ is in voxel units and may include motion normal to the starting plane.
+
+\note{One pixel through the saved 3B fit}{Rank four stores angles $(3.11035,0.06911,3.05446)$ radians and centre $(406.771,271.232,138.400)$. After the crop change the centre is $(506.771,371.232,138.400)$. Pixel $(450,300)$ lies half a step along each image axis from that centre. Its initial CT coordinate therefore equals $\bv o_{\rm fit}+0.5\,\bv e_r+0.5\,\bv e_c$.\\[3pt]
+\code{start_plane()} gives $(506.317,371.773,138.381)$. The learned displacement is approximately $(12.446,-15.850,1.209)$. The saved \code{ours_coords.npy} entry is $(518.762,355.923,139.590)$, up to rounding. Add the expanded CT origin $(0,150,400)$ to obtain $(518.762,505.923,539.590)$ in TIFF row, column, depth order.}
+
+\topic{Comparing morphology after deformation}
+\subsection{Fixed Xenium edges and moving CT edges}
+For Xenium we normalized log density, smoothed it with a Gaussian of standard deviation 1.5 pixels and applied contrast-limited adaptive histogram equalization with clip limit 0.01 and tile size 64. Sato ridge filtering at scales 2, 3 and 4 was followed by directional suppression using a Hessian scale of 1.5 pixels. Hysteresis retained weak ridge maxima connected to strong ones, with thresholds at the 79th and 80th percentiles of the tissue ridge response. This binary edge mask $E_X$ remained fixed.
+
+At each update we sampled the CT at the current surface $\phi=\phi_\theta$. We converted its image $C_\phi$ into a continuous edge response $e_\phi$,
+\begin{equation}
+ a_\phi(p)=\norm{\nabla(G_3*C_\phi)(p)}_2^2,\qquad
+ e_\phi(p)=\frac{a_\phi(p)}{a_\phi(p)+\tau}.
+\end{equation}
+Here $G_3$ is a Gaussian with standard deviation three pixels, $*$ denotes convolution and $\nabla$ collects the row and column derivatives of the blurred image. The energy $a_\phi$ is their sum of squares. We set $\tau$ once to the 80th percentile of the initial energy $a_{\phi_0}$, using the mean if this percentile was zero.
+
+\note{Why recompute CT edges?}{At energy $\tau$ the response is one half. Stronger gradients give a value closer to one. A smooth response lets the loss change as the sampling surface moves through depth. In \code{edge_mind.py}, \code{prepare_warped} freezes the calibration, and \code{WarpedMind.__call__} computes the moving descriptors again. Hard CT Canny edges are used for evaluation.}
+
+\subsection{Edge context and the loss}
+We averaged each edge image $E$ over $8\times8$ cells. Around each cell we accumulated edge mass in three rings with radii $(16,32]$, $(32,64]$ and $(64,128]$ pixels. Each ring had 12 angular bins, with votes split linearly between adjacent bins. We divided by the ring mass floored at $10^{-6}$, added $10^{-6}$ and took the square root. The resulting 36-channel context $B(E)$ was the input to the four-component descriptor in Eq.~\eqref{eq:mind}.
+
+Let $\Lambda$ denote the pooled grid and $q$ a cell. We measured the weighted mean absolute descriptor difference,
+\begin{equation}
+ L_{\rm edge}=\sum_{q\in\Lambda}\frac{w(q)}{4}
+ \norm{\M(B(E_X))(q)-\M(B(e_\phi))(q)}_1 .
+\end{equation}
+The norm $\norm{\cdot}_1$ sums four absolute differences. We formed $w(q)$ by pooling $\exp[-d_X(p)^2/(2\cdot32^2)]$ and normalizing the pooled weights to sum to one. Here $d_X(p)$ is the distance in pixels to the nearest fixed Xenium edge.
+
+\note{Two uses of MIND}{\code{MIND.py} compares neighbours in both stages. The rigid search compares local intensity patterns. Here \code{edge_mind.dense_mind} compares local arrangements of edges. A $900\times600$ image yields $113\times75$ pooled sites, each with 36 context values and then four similarity values.}
+
+\topic{Objective and optimization}
+\subsection{Intensity agreement}
+For an image $I$, let $\mu_I$ and $\sigma_I$ be its mean and sample standard deviation over the full grid. Standardizing each image independently gives the mean squared error (MSE)
+\begin{equation}
+ Z(I)=\frac{I-\mu_I}{\sigma_I+10^{-8}},\qquad
+ L_{\rm MSE}=\frac{1}{|\Omega|}\sum_{p\in\Omega}
+ [Z(C_\phi)(p)-Z(X)(p)]^2 .
+\end{equation}
+The grid size $|\Omega|=HW$ counts all reference pixels. The CT sampler replicates the nearest border value outside the crop. We assess sampling validity separately.
+
+\subsection{Orientation and smoothness}
+Let $D_r$ and $D_c$ be forward differences of the absolute map $\phi$ over one row and one column. With the initial unit normal $\bv n_0$, the signed projected area $J$ and its penalty $L_J$ are
+\begin{equation}
+ J(p)=\bv n_0^\top\!\left[D_r\phi(p)\times D_c\phi(p)\right],\qquad
+ L_J=\avg_{p\in F}\left(\max\{0,0.5-J(p)\}^2\right).
+\end{equation}
+The set $F$ excludes the last row and column so both differences exist. The rigid grid has $J=1$. Values below 0.5 incur a quadratic penalty. A negative value indicates a reversal of projected orientation. This local constraint cannot guarantee global injectivity.
+
+Write $\Delta_k$ for component $k$ of $\Delta_\theta$ in row, column or depth order. The bending penalty $L_B$ averages over the interior grid $U$, excluding a one-pixel margin,
+\begin{equation}
+ L_B=\avg_{p\in U}\sum_{k=1}^{3}
+ \left[(D_{rr}\Delta_k(p))^2+(D_{cc}\Delta_k(p))^2+2(D_{rc}\Delta_k(p))^2\right].
+\end{equation}
+Here $D_{rr}$ and $D_{cc}$ are centred second differences and $D_{rc}$ is the centred mixed difference. The factor two counts both off-diagonal entries of the Hessian. Affine displacements have zero bending energy.
+
+\note{Reading the penalties in \code{utils.py}}{If the column step shrinks to a quarter of its length and the row step stays fixed, $J=0.25$. The cell contributes $(0.5-0.25)^2=0.0625$ before weighting in \code{neg_Jdet_loss}. Uniform shrinkage has zero cost in \code{bending_map}, which measures changes in slope. This is why the two penalties serve different purposes.}
+
+\subsection{Full-resolution fit}
+We used Adam with AMSGrad, learning rate 0.001 and seed 42. Each of 200 updates used the entire image to minimize the total loss $L$ over the network parameters $\theta$.
+\begin{equation}
+ \boxed{L(\theta)=0.70\,L_{\rm edge}+0.30\,L_{\rm MSE}+2.5\,L_J+1.0\,L_B.}
+\end{equation}
+We held the initial plane and its normal fixed throughout. Only the network parameters changed. Manual points and curves were excluded from fitting and stopping.
+
+\note{Read one update in the code}{In \code{run_benchmark.fit}, \code{coords()} adds the displacement to \code{initial}. In \code{train.objective}, the sampler produces the CT image, then the two data terms and two penalties yield a scalar. \code{loss.backward()} computes derivatives and \code{opt.step()} updates the network. The 70/30 split sets coefficients. It does not specify each term's share of the gradient.}
+
+
+\ifnotes
+\clearpage
+\begingroup\color{notegray}\sffamily
+{\LARGE\bfseries Inside the training loop\par}
+\smallskip
+{\small Reading notes only \enspace/ \enspace The path from six numbers to 540,000 sampling locations\par}
+\medskip
+\textbf{Does the optimizer change the rigid pose?}
+
+The stored pose, the rotation basis and the dense initial grid describe the same rigid placement. The change of representation alone does not move the tissue. The network can subsequently move the whole surface, or bend part of it, by changing its predicted displacement. The code never steps the six saved pose numbers.
+
+\note{1 \enspace Load the correct starting grid}{\code{prepare_benchmark.py} reads the fourth row of \code{candidate_poses}. The 3B array comes from \code{data/xenium_0040243_3B_ref_fft_mind_initial_pose.npz}. The centre is translated to the expanded crop. \code{start_plane()} in \code{run_benchmark.py} calls \code{plane_coords()} with that centre and rotation.\\[4pt]
+\code{field_tensor()} changes the array layout from $(900,600,3)$ to $(1,3,900,600)$. The leading one is a batch of one section. The three channels store row, column and depth in voxels. No interpolation happens in this rearrangement.}
+
+\note{2 \enspace Why fit a plane to a plane?}{\code{utils.fit_rigid_plane_to_coords} fits the centred 2D lattice to the initial 3D grid using a least-squares rigid fit (Procrustes). This gives the same calculation for a flat start and an oblique start. It recovers an oriented reference normal from whichever grid was supplied. It runs once before Adam.\\[4pt]
+For 3B the normal is approximately $(0.0715,0.0251,-0.9971)$. The call sets \code{upward_facing=False} to preserve the row and column directions. Flipping just the reference normal would make an unchanged plane score $J=-1$ instead of $+1$. The fitted grid is a reference. The actual displacement is computed as \code{q - initial}.}
+
+\note{3 \enspace Which coordinates enter the network?}{\code{generate_grid2D_tensor} creates the 2D input positions. The code flattens them to $540{,}000$ rows of two values. \code{network.DisplacementField3D} evaluates the same network at every location. \code{train.Candidate.displacement} scales and rearranges the outputs into a 3D offset per pixel. The last layer starts at zero, so the first evaluation samples exactly the selected plane.\\[4pt]
+If the network predicted the same vector everywhere, it would translate the plane. If the offsets varied linearly, they could tilt or stretch it. Nonlinear variation lets it curve. This is why a single updated rotation and centre would be insufficient.}
+
+\note{4 \enspace Which coordinates enter the sampler?}{\code{utils.SpatialTransformerCoords3D.forward} converts the absolute CT voxel coordinates to the sampler's range $[-1,1]$ and swaps the first two axes to give column, row, depth. Here the denominators are $699$, $1012$ and $299$, one less than each expanded CT dimension. These are different from the two network input denominators in Eq.~\eqref{eq:surface}.\\[4pt]
+The network is evaluated on the fixed image grid. The CT is evaluated at moving locations. A positive change in the sampled column looks farther right in the source CT, so a fixed feature can appear farther left in the reconstructed image.}
+\note{5 \enspace What the optimizer can see}{The error at one reconstructed pixel depends on nearby CT voxel intensities through trilinear interpolation. Backpropagation follows that dependence through the sampling coordinates to the network weights. A spatially constant patch gives little information about which way to move, even when its intensity error is large. The shared network and geometric terms couple that patch to its surroundings.}
+\endgroup
+\fi
+
+\ifnotes\else\clearpage\fi
+\topic{Evaluation of the 3B registration}
+\subsection{Projected landmark errors}
+Seven point pairs and seven curve pairs were marked on a $900\times500$ reference and a separate CT annotation plane. We removed the added 50 image columns on each side and expressed CT coordinates in the original crop. We projected the predicted locations orthogonally onto the annotation plane, using its row and column axes to recover pixel coordinates. The point error was the Euclidean distance from each projected point to its paired CT mark.
+
+For each curve pair, we sampled both strokes at 64 equally spaced arc-length positions. Let $P$ be the set of projected source samples and $Q$ the set of CT samples. We computed the symmetric mean nearest-sample distance
+\begin{equation}
+ d_{\rm curve}(P,Q)=\frac12\left[
+ \frac{1}{|P|}\sum_{a\in P}\min_{b\in Q}\norm{a-b}_2+
+ \frac{1}{|Q|}\sum_{b\in Q}\min_{a\in P}\norm{b-a}_2\right].
+\end{equation}
+Here $a$ and $b$ are two-dimensional points, $|P|$ and $|Q|$ count samples, and $\norm{a-b}_2$ is their Euclidean distance in pixels. Both directions contribute equally. The combined score averages the mean point error and mean curve error with equal weights.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Points (px)} & \multicolumn{2}{c}{Curves (px)} & Combined\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Stage & Mean & Median & Mean & Median & Mean (px)\\\midrule
+Rigid FFT4 & 37.72 & 36.86 & 33.67 & 23.35 & 35.69\\
+After 200 updates & 31.82 & 26.98 & 26.23 & 26.57 & 29.03\\
+\bottomrule
+\end{tabular}
+\end{center}
+Both mean errors decreased, although the median curve error increased. These projected distances measure agreement on one development section. They cannot determine whether the recovered anatomical depth is correct.
+
+\note{Why the annotation plane is separate}{The annotation plane tells us where the human marks were drawn. It is never substituted for the starting plane. \code{plot_fft4_stages.crop_manual_errors} uses \code{edge_mind.project} to discard the component perpendicular to that annotation plane. Two points at different depths along that normal can receive the same projected score.}
+
+\note{Which saved field should I read?}{The notebook \code{fft4_components.ipynb} stores the mixed fit with Jacobian and bending penalties under key \code{MJB} in \code{data/fft4_7030_fields.npz}. Its coordinates use the search crop. The benchmark adds \code{ct_offset} once and exports \code{data/benchmark/0040243-3B/ours_coords.npy}. The latter already uses the expanded CT frame.\\[4pt]
+For a fresh reference fit from the saved pose, run the following in \code{0415-test0/}. This replaces the benchmark field and settings. Omitting \code{--refit} reuses the saved fit for 3B.\\[3pt]
+\code{python run_benchmark.py --cases 0040243-3B --methods ours --refit}}
+
+\note{Separate figure study \enspace/\enspace simulation checkpoints}{\code{bootstrap_updated.py} uses a simulated CT slice and a horizontal start at depth 250. Its longer MSE-only run saves intermediate fields after Adam updates. Those checkpoints and the known simulation plane used to plot residuals play no role in the 200-step Xenium fit.}
+\end{document}

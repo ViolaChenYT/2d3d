@@ -1,4 +1,14 @@
-legacy/
+# Preserve archived project source in backups. Keep the original legacy files local.
+/legacy/*
+!/legacy/0414-inspects/
+!/legacy/0415-test0/
+!/legacy/README.md
+/legacy/0414-inspects/0414-inspect.ipynb
+*.aux
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
 *.png
 */__pycache__/*
 *.npy

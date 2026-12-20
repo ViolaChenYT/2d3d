@@ -1,3 +1,19 @@
+# Expression inputs for evaluation
+
+`read_expression` loads gene names and cell counts from a Xenium H5AD file.
+`normalized` scales each nonempty cell to a total of 10,000 and applies
+`log1p`. The multi-section evaluator computes PCA and clusters to measure
+expression coherence after registration.
+
+From `0415-test0`, run the following with the saved full-resolution fits.
+
+```bash
+python multisection.py --suite focus
+```
+
+The [multi-section protocol](../0415-test0/multisection.md) lists outputs in
+`data/multisection/` and the settings for the 30-section screen.
+
 # Xenium gene PCA
 
 Requested task: compute five principal components from the 101-gene Xenium

@@ -32,7 +32,7 @@ from scipy import ndimage as ndi
 from scipy.interpolate import RBFInterpolator
 from scipy.optimize import minimize
 from scipy.signal import fftconvolve
-from skimage import feature, filters, measure, morphology, segmentation
+from skimage import exposure, feature, filters, measure, morphology, segmentation
 
 OUTSIDE, NEUROPIL, CELLBODY, LAYERED = 0, 1, 2, 3
 TISSUE = 0      # channel 0 of the soft maps is the tissue silhouette (label 0 = outside in the label maps)
@@ -88,6 +88,11 @@ class Params:
     min_conf: float = 0.5
     min_gain: float = 0.02              # accept a local shift only if region Dice improves this much
     tps_smoothing: float = 5e3
+    # Optional local contrast enhancement before Sato. Preserve existing runs by default.
+    xen_clahe_clip: float = 0.0
+    xen_clahe_tile: int = 64
+    xen_hysteresis_pct: tuple | None = None  # enables directional ridge suppression
+    xen_nms_sigma: float = 1.5
 
 
 # ============================================================================ preprocessing
@@ -124,16 +129,79 @@ def ct_edges(ct, p: Params):
     return dict(img=x, mask=m, edges=e)
 
 
-def xenium_edges(ref, p: Params):
+def suppress_ridges(ridge, sigma):
+    """Keep maxima across a bright ridge along the most negative Hessian direction."""
+    if sigma <= 0:
+        raise ValueError("xen_nms_sigma must be positive")
+    rr, rc, cc = feature.hessian_matrix(
+        ridge, sigma=sigma, order="rc", use_gaussian_derivatives=True
+    )
+    angle = 0.5 * np.arctan2(-2 * rc, cc - rr)
+    step = np.stack((np.cos(angle), np.sin(angle)))
+    grid = np.indices(ridge.shape)
+    plus = ndi.map_coordinates(ridge, grid + step, order=1, mode="nearest")
+    minus = ndi.map_coordinates(ridge, grid - step, order=1, mode="nearest")
+    curved = rr + cc < np.hypot(rr - cc, 2 * rc)
+    return np.where(curved & (ridge > minus) & (ridge >= plus), ridge, 0)
+
+
+def ridge_hysteresis(peaks, low, high):
+    """Keep weak maxima reachable from a strong maximum, including diagonal links."""
+    if not 0 <= low <= high:
+        raise ValueError("Expected 0 <= low <= high")
+    return ndi.binary_propagation(peaks > high, mask=peaks > low,
+                                  structure=np.ones((3, 3), dtype=bool))
+
+
+def xenium_response(ref, p: Params):
+    """Compute the shared Xenium stages through the continuous Sato response."""
     x, valid = xenium_density(ref, p)
     m = tissue_mask(x, sigma=6, frac=0.6)
-    ridge = filters.sato(filters.gaussian(x, p.xen_density_sigma), sigmas=p.xen_ridge_sigmas, black_ridges=False)
+    blurred = filters.gaussian(x, p.xen_density_sigma)
+    if not 0 <= p.xen_clahe_clip <= 1 or p.xen_clahe_tile < 1:
+        raise ValueError("Use a CLAHE clip limit in [0, 1] and a positive tile size.")
+    ridge_input = blurred
+    if p.xen_clahe_clip > 0:
+        ridge_input = exposure.equalize_adapthist(
+            blurred, kernel_size=p.xen_clahe_tile, clip_limit=p.xen_clahe_clip
+        )
+    ridge = filters.sato(ridge_input, sigmas=p.xen_ridge_sigmas, black_ridges=False)
     ridge *= morphology.erosion(m, morphology.disk(3))
-    e = (ridge > np.percentile(ridge[m], p.xen_ridge_pct)) | outline(m)
-    e = morphology.skeletonize(morphology.closing(e, morphology.disk(p.xen_close_r)))
-    e &= morphology.erosion(valid, morphology.disk(3))
-    e = morphology.remove_small_objects(e, max_size=p.min_edge_len, connectivity=2)
-    return dict(img=x, mask=m, edges=e, ridge=ridge)
+    return dict(img=x, mask=m, ridge=ridge, blurred=blurred, ridge_input=ridge_input,
+                valid=morphology.erosion(valid, morphology.disk(3)))
+
+
+def xenium_edges(ref, p: Params):
+    result = xenium_response(ref, p)
+    m, ridge, valid = result["mask"], result["ridge"], result["valid"]
+    baseline = (ridge > np.percentile(ridge[m], p.xen_ridge_pct)) | outline(m)
+    result["edges"] = clean_ridges(morphology.closing(baseline, morphology.disk(p.xen_close_r)),
+                                   valid, p.min_edge_len)
+    if p.xen_hysteresis_pct is None:
+        return result
+    result["peaks"] = suppress_ridges(ridge, p.xen_nms_sigma)
+    return threshold_ridges(result, p.xen_hysteresis_pct, p.min_edge_len)
+
+
+def clean_ridges(binary, valid, min_length):
+    return morphology.remove_small_objects(morphology.skeletonize(binary) & valid,
+                                           max_size=min_length, connectivity=2)
+
+
+def threshold_ridges(source, percentiles, min_length):
+    """Set min_length=None to use hysteresis directly without cleanup or an outline."""
+    low, high = percentiles
+    if not 0 <= low < high <= 100:
+        raise ValueError("Use 0 <= low < high <= 100 for Xenium hysteresis percentiles")
+    # The original distribution avoids the zeros introduced by suppression.
+    mask = source["mask"]
+    thresholds = np.percentile(source["ridge"][mask], (low, high))
+    linked = ridge_hysteresis(source["peaks"], *thresholds)
+    edges = linked if min_length is None else clean_ridges(linked | outline(mask), source["valid"], min_length)
+    result = dict(source, thresholds=thresholds, linked=linked, edges=edges)
+    if "edges" in source:
+        result.setdefault("baseline", source["edges"])
+    return result
 
 
 # ============================================================================ 2. regions

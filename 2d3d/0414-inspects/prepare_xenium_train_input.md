@@ -1,37 +1,26 @@
-# prepare_xenium_train_input.py
+# Prepare Xenium and CT inputs
 
-This script prepares a practical CPU-sized training pair for the first real
-Xenium alignment attempt using `0415-test0/train.py`.
-
-Prompt context:
-
-> Try aligning one Xenium slice, `0040243-3B`, to the 3D volume using the rough
-> alignment parameters. Create necessary input files, run train scripts and
-> visualization scripts.
-
-The script reads `0414-inspects/data/0040243-3B-rough-aligned-z500.npy` and
-crops it using the same spatial TIFF bounds used for `0415-test0/cropped_img.npy`:
-
-```text
-Z: 400:700
-Y: 100:1000
-X: 250:750
-```
-
-For `train.py`, the TIFF crop is reoriented from `Z,Y,X` to `Y,X,Z`, so the
-reference image shape is `(900, 500)` and the volume shape is `(900, 500, 300)`.
-The default `init_z` is therefore `100`, corresponding to original TIFF `z=500`
-inside the cropped `Z=400:700` range. It writes:
-
-- `0415-test0/data/xenium_0040243_3B_ref.npy`
-- `0415-test0/data/xenium_0040243_3B_volume.npy`
-- `0415-test0/data/xenium_0040243_3B_prep.npz`
-- `0414-inspects/data/xenium_0040243_3B_rough_aligned_matching_cropped_img.npy`
-
-Run:
+From `0414-inspects`, run the following to regenerate the inputs. These
+commands replace local arrays. Skip them when using the saved preparation.
 
 ```bash
-/n/fs/ragr-data/users/hz7140/miniforge3/envs/mm312/bin/python3 0414-inspects/prepare_xenium_train_input.py
+python dump_xenium_images.py --skip-figures
+python rough_align_xenium_to_volume.py
+python prepare_xenium_train_input.py
 ```
 
-An already rough-aligned reference can also be a channel-first `(C,H,W)` stack. Cropping and block averaging act on each channel in the same spatial frame. The saved reference retains the channel axis.
+The [image export](dump_xenium_images.md) provides the native channel stacks
+and their averages. [Rough alignment](rough_align_xenium_to_volume.md) saves
+each aligned average and its affine at TIFF depth 500. The 3B preparation
+uses `data/0040243-3B-avg-rough-aligned-z500.npy` and CT channel 0 at rows
+100–999, columns 250–749 and depths 400–699. The outputs in
+`../0415-test0/data/` share the prefix `xenium_0040243_3B_` and end in
+`ref.npy`, `volume.npy` and `prep.npz`.
+
+[Pose search](../0415-test0/estimate_initial_pose.md) uses the 900 × 500
+reference. [Benchmark preparation](../0415-test0/prepare_benchmark.md)
+expands the frame for refinement and warps channel 1 with the average affine
+for evaluation. The four-channel check in the original training notebook
+also reads `xenium_0040243_3B_all_ref.npy`. To reproduce that check, save
+the nonzero native channels from `select_reference_channels(path, "all")`
+without the appended average, cropped to `[:-1, 100:1000, 250:750]`.

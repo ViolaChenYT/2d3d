@@ -1,3 +1,32 @@
+# Fit the FFT4 surface
+
+[run_benchmark.py](run_benchmark.md) runs the optimizer. It uses the fourth
+wide MIND-only FFT candidate, the expanded 900 × 600 Xenium reference and
+1013 × 700 × 300 CT crop. Run from this directory in the benchmark environment.
+
+```bash
+python run_benchmark.py --cases 0040243-3B --methods ours --refit
+```
+
+This replaces the benchmark coordinates and JSON in
+`data/benchmark/0040243-3B/`. Omit `--refit` to export the reference MJB
+field from `data/fft4_7030_fields.npz` with the CT crop offset restored.
+[The training notebook](fft4_components.ipynb) contains the original fit
+and regularizer comparisons.
+
+`train.py` provides the network wrapper, target normalization and loss.
+The seeded network starts with zero displacement. Adam with AMSGrad takes
+200 updates at 0.001 with seed 42. The objective is
+
+    0.70 × warped Edge MIND + 0.30 × standardized MSE
+    + 2.5 × signed-area penalty + 1.0 × bending energy
+
+The area term uses the initial plane normal and a 0.5 threshold. Bending
+uses second differences of displacement. The [ablation study](fft4_loss_ablation.md)
+holds the remaining coefficients fixed for each deletion. Manual landmarks
+enter scoring only. See [the equations](registration_methods.tex) and
+[benchmark protocol](benchmark.md) for coordinates and controls.
+
 # train.py
 
 ## Purpose
@@ -182,3 +211,29 @@ removes neural displacements normal to the initial plane. The affine-fit
 control approximates the final surface with a least-squares affine map.
 Both are post hoc comparisons. The notebook's initial pose ranking uses
 a different evaluation mask and 2D CT segmentation.
+
+## Optional MIND on contour shape context
+
+Set `--edge_weight` from 0 (default, unchanged image loss) to 1 (edge MIND alone). For example, `--loss mind --edge_weight 0.5 --edge_stride 8` averages intensity MIND and edge MIND. The same option works with `--loss mse`. These terms differ in scale. The existing residual penalty follows the base loss choice, including the quarter factor for mind. Training, candidate screening and stopping use the same mixture. Semantic map mode is separate.
+
+The fixed descriptor grid is computed per initial plane. Only the image term can directly constrain normal motion. See [edge_mind.md](edge_mind.md) for the historical controlled experiment and [registration_methods.tex](registration_methods.tex) for the current method. No manual data is needed for training.
+
+### Computing shape context on the deformed image
+
+With a positive edge weight, use --edge_mode warped to compute the morphology loss on the current sampled CT image in both training and evaluation. The default mode fixed retains the original plane descriptors. Example settings are --loss mind --edge_weight 0.5 --edge_mode warped --edge_stride 8. See [warped_mind.ipynb](warped_mind.ipynb) for the depth gradient and evaluation. A separate 3D descriptor volume is unnecessary.
+
+## Wide FFT followed by learned deformation
+
+Run `./train_fft_mind.sh` from this directory with PYTHON_BIN pointing to the project Python. It refreshes the separate wide FFT shortlist with zero Dice and trains all four candidates using the existing warped morphology objectives. The default sample is xenium_0040243_3B. Model outputs use data/<sample>_fftfit_<key> with keys blend, edge and mseblend. The previous silhouette and contour experiments retain their own filenames.
+
+The optional --save_stages flag saves each active candidate's post-update coordinates before screening and at block ends, named <output_name>_rank<R>_step<S>.npy. It has no effect on the objective, optimizer, screening or stopping. The [results notebook](fft_deformation.ipynb) uses the default 50-update schedule with screening at steps 10 and 20, rigid refitting after step 25 and final output at step 50. Its rigid fit panel isolates the rigid component of the final surface. It reads the manual annotations only after the trained fields have been selected.
+
+See [stage figures](figure/xenium_0040243_3B_fftfit/) and [evaluation CSV](data/xenium_0040243_3B_fftfit_metrics.csv). Errors are relative to projections on the original annotated plane, whose depth can differ from the estimated surface.
+
+## Bending energy for a full 3D field
+
+Use --lambda_b 235.05659777651385 --lambda_v 0 --lambda_J 2.5 --jac_eps 0.5 to reproduce the selected regularization setting in [the sweep](bending_sweep.md). This coefficient was calibrated on one simulation. It is not a recommended universal default. A positive --lambda_b switches off magnitude regularization unless --lambda_v is explicitly supplied. A Jacobian-only control needs both --lambda_v 0 and --lambda_b 0. Omitting both options preserves the old baseline. MIND's quarter factor applies only to the magnitude coefficient.
+
+The implementation differences all three displacement channels on the unit reference grid before adding the absolute sampling coordinates. The same coefficient applies during training, candidate screening, validation and termination. The rigid fit still sets the reference normal. When magnitude is off, uniform translations and affine changes have zero bending cost. Check the displacement, orientation and strain maps separately.
+
+Use --trace_every 5 for a diagnostic CSV under data/ named <output_name>_trace.csv. Rows record completed updates before the next step, including step 0 and the last pre-update state. Component gradients are unweighted Euclidean norms over network parameters. The total loss uses the training weights. Computing gradients of inactive terms costs additional time and does not contribute to the optimizer update.

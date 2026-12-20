@@ -6,8 +6,7 @@
 normalized `(h, w)` query positions and outputs residual 3D coordinates
 `(drow, dcol, ddepth)`.
 
-These residuals are added to the rigid baseline plane fitted in the current
-alternation block:
+These residuals are added to the fixed starting plane for each fit:
 
     R(h, w) = G(h, w) + D(h, w)
 

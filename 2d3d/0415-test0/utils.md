@@ -3,8 +3,7 @@
 ## Purpose
 
 `utils.py` provides the absolute-coordinate spatial transformer, rigid plane
-fitting helper, initialization helper, and geometry losses for the alternating
-3D-to-2D alignment pipeline.
+fitting helper, initialization helper, and geometry losses for FFT4 registration and evaluation.
 
 ## Contents
 
@@ -75,4 +74,10 @@ and the loss is the mean squared hinge penalty on this quantity:
 
 ### `magnitude_loss(field)`
 
-Returns `mean(field^2)` and is used on the residual field `D(h, w)`.
+Alternating training penalizes the mean squared displacement from the fitted rigid plane.
+
+### Bending and signed area
+
+bending_map(field) takes a tensor of shape (N, C, H, W) with unit grid spacing. On the common interior it sums squared row and column second differences plus twice the squared centered mixed derivative over C. Averaging the resulting (N, H-2, W-2) map gives the bending penalty. Constant and affine fields have zero energy. For (row squared, column squared, row times column) the energy is 10 per pixel.
+
+oriented_area(coords, ref_normal) exposes the projected cross product used by neg_Jdet_loss. It returns one signed value per forward-difference cell. Values below the configured threshold incur a squared hinge. Positive area alone does not prove global injectivity.
