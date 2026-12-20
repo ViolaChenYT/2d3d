@@ -5,7 +5,7 @@ tests. These include a small synthetic registration that needs no external data.
 
 ```sh
 python -m pip install -r requirements.txt
-(cd 2d3d/0415-test0 && python -m unittest discover)
+(cd 2d3d/pipeline && python -m unittest discover)
 ```
 
 ## Register section 0040243-3B
@@ -15,11 +15,11 @@ Place the original `Z1224-18TF_Segmentation-Interpolated.tif` in
 The data and generated files stay local. Start at the repository root.
 
 ```sh
-cd 2d3d/0414-inspects
+cd 2d3d/inspects
 python dump_xenium_images.py --sample-ids 0040243 --labels 3B --skip-figures
 python rough_align_xenium_to_volume.py --label-glob '0040243-3B-avg.npy'
 python prepare_xenium_train_input.py
-cd ../0415-test0
+cd ../pipeline
 python estimate_initial_pose.py --volume_path data/xenium_0040243_3B_volume.npy \
   --reference_path data/xenium_0040243_3B_ref.npy --fft_wide --fft_dice_weight 0
 python prepare_benchmark.py
@@ -45,7 +45,7 @@ grid and destination voxels in the original TIFF.
 
 ## Other inputs
 
-For a prepared simulation, put `cropped_img.npy` in `2d3d/0415-test0/` and
+For a prepared simulation, put `cropped_img.npy` in `2d3d/pipeline/` and
 `sample_nll_0.npy` and `sample_nll_0_gt_coords.npy` in its `data/` directory.
 Run the last three commands there with `--cases nll0` on each. Scores go
 to `data/benchmark/subset.csv` and include coordinate errors in voxels.

@@ -10,7 +10,7 @@ from prepare_xenium_train_input import select_reference_channels
 BASE = Path(__file__).resolve().parent
 DATA = BASE/'data'
 ROOT = DATA/'benchmark'
-RAW = BASE.parent/'0414-inspects/data'
+RAW = BASE.parent/'inspects/data'
 REAL = '0040243-3B'
 SIM = ['nll0','nll1','contrast']
 SPACING, LEVELS, THREADS = 20, 3, 3

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rough_align_xenium_to_volume as ra  
 
 BASE_DIR = Path(__file__).resolve().parent
-TRAIN_DIR = BASE_DIR.parent / "0415-test0"
+TRAIN_DIR = BASE_DIR.parent / "pipeline"
 DEFAULT_VOLUME_PATH = BASE_DIR.parents[1] / "3d_bee_brains" / "Z1224-18TF_Segmentation-Interpolated.tif"
 DEFAULT_REFERENCE_PATH = BASE_DIR / "data" / "0040243-3B-avg-rough-aligned-z500.npy"
 DEFAULT_OUTPUT_NAME = "xenium_0040243_3B"
@@ -117,7 +117,7 @@ def select_reference_channels(aligned_path: Path, channels: str) -> tuple[np.nda
     return reference.astype(np.float32), indices
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Prepare real Xenium train inputs for 0415-test0/train.py")
+    parser = argparse.ArgumentParser(description="Prepare real Xenium train inputs for pipeline/train.py")
     parser.add_argument("--volume-path", type=Path, default=DEFAULT_VOLUME_PATH)
     parser.add_argument("--reference-path", type=Path, default=DEFAULT_REFERENCE_PATH)
     parser.add_argument("--channels", type=str, default="avg", help="Reference channels to use: 'avg', 'all' (nonzero native channels plus avg), or a single channel index (0-based)")

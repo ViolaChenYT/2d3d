@@ -19,7 +19,7 @@ from scipy.ndimage import map_coordinates
 
 BASE = Path(__file__).resolve().parent
 DATA_DIR = BASE / "data"
-ROUGH_ALIGN_DIR = BASE.parent / "0414-inspects"
+ROUGH_ALIGN_DIR = BASE.parent / "inspects"
 if str(ROUGH_ALIGN_DIR) not in sys.path:
     sys.path.append(str(ROUGH_ALIGN_DIR))      # append, so local utils.py etc. win name clashes
 import rough_align_xenium_to_volume as ra      # noqa: E402
