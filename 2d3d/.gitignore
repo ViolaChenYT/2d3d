@@ -1,8 +1,0 @@
-legacy/
-*.png
-*/__pycache__/*
-*.npy
-*.npz
-*.html
-0414-inspects/0414-inspect.ipynb
-0415-test0/legacy_code.ipynb

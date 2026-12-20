@@ -13,7 +13,7 @@ import numpy as np
 import tifffile
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_VOLUME_PATH = Path("/Users/yc1709/Documents/2d3d/3d_bee_brains/Z1224-18TF_Segmentation-Interpolated.tif")
+DEFAULT_VOLUME_PATH = BASE_DIR.parents[1] / "3d_bee_brains" / "Z1224-18TF_Segmentation-Interpolated.tif"
 DEFAULT_XENIUM_DATA_DIR = BASE_DIR / "data"
 DEFAULT_OUTPUT_DATA_DIR = BASE_DIR / "data"
 DEFAULT_FIGURE_DIR = BASE_DIR / "figure"

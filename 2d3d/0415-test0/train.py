@@ -37,7 +37,7 @@ from scipy.ndimage import gaussian_filter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from estimate_initial_pose import (
-    DEFAULT_INIT_X, DEFAULT_INIT_Y, DEFAULT_INIT_Z, add_prefilter_arguments, search_options_from_args,
+    DEFAULT_INIT_X, DEFAULT_INIT_Y, DEFAULT_INIT_Z, add_prefilter_arguments, search_options_from_args, fft_options,
     orientation_matches, Pose, plane_coords, initial_pose_path, load_initial_pose, optional_init_xyz, reference_hw, write_initial_pose,
 )
 from MIND import mind_loss_2d_multichannel
@@ -47,7 +47,7 @@ from utils import (
     build_initial_coords_tensor,
     fit_rigid_plane_to_coords,
     generate_grid2D_tensor,
-    magnitude_loss,
+    magnitude_loss, bending_map,
     neg_Jdet_loss,
     plane_params_to_string,
 )
@@ -70,6 +70,7 @@ DEFAULT_EPOCHS_PER_ALT = 500
 DEFAULT_LR = 0.005
 DEFAULT_LR_DECAY = 1.0
 DEFAULT_SIGMA_START = 1.0
+DEFAULT_LAMBDA_B = 0.0
 DEFAULT_LAMBDA_J = 2.5
 DEFAULT_LAMBDA_V = 0.0005
 DEFAULT_JAC_EPS = 0.5
@@ -80,6 +81,8 @@ DEFAULT_SCREEN_FRACTION = 0.2
 DEFAULT_CHECK_EVERY = 10
 DEFAULT_PATIENCE = 5
 DEFAULT_MIN_DELTA = 1e-4
+DEFAULT_EDGE_WEIGHT = 0.0
+DEFAULT_EDGE_STRIDE = 8
 
 
 def parse_args():
@@ -105,7 +108,10 @@ def parse_args():
     p.add_argument("--sigma_start", default=DEFAULT_SIGMA_START, type=float,
                    help="Gaussian smoothing sigma at the first outer block for both volume and query")
     p.add_argument("--lambda_J", default=DEFAULT_LAMBDA_J, type=float)
-    p.add_argument("--lambda_v", default=DEFAULT_LAMBDA_V, type=float,
+    p.add_argument("--lambda_b", default=DEFAULT_LAMBDA_B, type=float,
+                   help="Bending energy coefficient. Positive values disable magnitude by default")
+    p.add_argument("--trace_every", type=int, default=0, help="Period for loss and gradient diagnostics (0 disables)")
+    p.add_argument("--lambda_v", type=float,
                    help="Residual weight for MSE; MIND automatically uses one quarter of this value")
     p.add_argument("--jac_eps", default=DEFAULT_JAC_EPS, type=float)
     p.add_argument("--device", default=DEFAULT_DEVICE, help="auto (cuda > mps > cpu), or e.g. cpu, cuda:0, mps")
@@ -113,8 +119,16 @@ def parse_args():
                    help="mse: z-scored MSE against the channel-mean target; "
                         "mind: multichannel MIND against all reference channels; "
                         "semantic: soft Dice on prepared tissue maps")
+    p.add_argument("--edge_weight", type=float, default=DEFAULT_EDGE_WEIGHT,
+                   help="Fraction of image loss from shape-context MIND (0 to 1)")
+    p.add_argument("--edge_mode", choices=("fixed", "warped"), default="fixed",
+                   help="Sample fixed CT descriptors or recompute them after 3D sampling")
+    p.add_argument("--edge_stride", type=int, default=DEFAULT_EDGE_STRIDE,
+                   help="Approximate shape-context lattice spacing in pixels")
     p.add_argument("--seed", type=int, help="Seed for network initialization")
     p.add_argument("--semantic_prefix", help="Path prefix for semantic _starts.npz and _volume.npy")
+    p.add_argument("--save_stages", action="store_true",
+                   help="Save post-update coordinates at screening and block boundaries")
     p.add_argument("--log_every", default=DEFAULT_LOG_EVERY, type=int)
     p.add_argument("--output_name", default=None,
                    help="Stem for output files (default: stem of reference_path)")
@@ -129,7 +143,16 @@ def parse_args():
                    help="Minimum absolute decrease in the monitored regularized loss")
     add_prefilter_arguments(p)
     args = p.parse_args()
-    args.init_guess = args.init_guess == "true" or args.initial_pose_path is not None
+    if args.lambda_v is None:
+        args.lambda_v = 0.0 if args.lambda_b else DEFAULT_LAMBDA_V
+    if args.trace_every < 0 or any(not math.isfinite(v) or v < 0 for v in
+                                  (args.lambda_b, args.lambda_v, args.lambda_J)):
+        p.error("Loss coefficients and trace interval must be finite and nonnegative")
+    if not 0 <= args.edge_weight <= 1 or args.edge_stride < 1:
+        p.error("Use edge_weight in [0,1] and positive edge_stride")
+    if args.edge_weight and args.loss == "semantic":
+        p.error("Edge MIND requires a raw image volume, use mind or mse")
+    args.init_guess = args.init_guess == "true" or args.initial_pose_path is not None or args.fft or args.fft_wide
     if args.loss == "semantic":
         if not args.semantic_prefix or args.initial_pose_path or args.normal_sign or args.row_sign:
             p.error("Semantic training uses --semantic_prefix with its own saved affine starts")
@@ -189,6 +212,7 @@ class Candidate:
     baseline: torch.Tensor | None = None
     normal: torch.Tensor | None = None
 
+    edge_term: object | None = None
     significant_best: float = math.inf
     stale_checks: int = 0
 
@@ -199,10 +223,13 @@ class Candidate:
             self.stale_checks += 1
         return self.stale_checks >= patience
 
-    def coords(self, grid, scale):
+    def displacement(self, grid, scale):
         h, w = self.initial.shape[-2:]
         delta = (self.network(grid) * scale).reshape(h, w, 3).permute(2, 0, 1)
-        return self.initial + delta.unsqueeze(0)
+        return delta.unsqueeze(0)
+
+    def coords(self, grid, scale):
+        return self.initial + self.displacement(grid, scale)
 
 
 def semantic_dice(target, sampled):
@@ -216,28 +243,59 @@ def semantic_dice(target, sampled):
     return (dice * present).sum() / present.sum().clamp_min(1), dice[0]
 
 
-def objective(coords, baseline, normal, volume, normalized_target, sampler, args):
-    warped = sampler(volume, coords)
-    if args.loss == "semantic":
+def objective(coords, baseline, normal, volume, normalized_target, sampler, args, edge_term=None, delta=None, trace=None):
+    weight = getattr(args, "edge_weight", 0.)
+    if weight and edge_term is None:
+        raise ValueError("Missing candidate-specific edge descriptors")
+    # FFT4 callers pass only the warped-image weights. The CLI supplies all options.
+    loss = getattr(args, "loss", "mse")
+    dynamic = getattr(args, "edge_mode", "warped") == "warped"
+    if weight < 1 or dynamic:
+        warped = sampler(volume, coords)
+    if weight:
+        morphology = edge_term(warped if dynamic else coords)
+    if weight == 1:
+        data = morphology
+    elif loss == "semantic":
         data = 1 - semantic_dice(normalized_target, warped)[0]
-    elif args.loss == "mind":
+    elif loss == "mind":
         data = mind_loss_2d_multichannel(zscore(warped), normalized_target,
                                          patch_radius=1, dilation=1)
     else:
         data = F.mse_loss(zscore(warped), normalized_target)
+    if 0 < weight < 1:
+        data = (1-weight)*data + weight*morphology
     jac = neg_Jdet_loss(coords, ref_normal=normal, eps=args.jac_eps)
-    residual = magnitude_loss(coords - baseline)
-    lambda_v = args.lambda_v * (0.25 if args.loss == "mind" else 1.0)
-    return data + args.lambda_J * jac + lambda_v * residual
+    total = data + args.lambda_J * jac
+    lambda_v = getattr(args, "lambda_v", 0.) * (0.25 if loss == "mind" else 1.0)
+    if lambda_v or trace is not None:
+        residual = magnitude_loss(coords - baseline)
+        total = total + lambda_v * residual
+    coefficient = getattr(args, "lambda_b", 0.)
+    if coefficient or trace is not None:
+        # Differentiate the displacement directly to avoid cancellation on large coordinates.
+        bend = bending_map(delta if delta is not None else coords - baseline).mean()
+        if coefficient:
+            total = total + coefficient * bend
+    if trace is not None:
+        parts = dict(similarity=data, bending=bend, jacobian=jac, magnitude=residual)
+        trace["total"] = total.item()
+        for key, component in parts.items():
+            trace[key] = component.item()
+            grads = torch.autograd.grad(component, trace["params"], retain_graph=True)
+            trace["grad_"+key] = torch.sqrt(sum(g.square().sum() for g in grads)).item()
+        trace.pop("params")
+    return total
 
 
 @torch.no_grad()
 def evaluate(candidate, grid, scale, volume, normalized_target, sampler, args):
-    coords = candidate.coords(grid, scale)
+    delta = candidate.displacement(grid, scale)
+    coords = candidate.initial + delta
     if not torch.isfinite(coords).all():
         return math.inf, coords
     plane = fit_rigid_plane_to_coords(coords, upward_facing=not args.init_guess)
-    loss = objective(coords, plane["coords"], plane["n0"], volume, normalized_target, sampler, args)
+    loss = objective(coords, plane["coords"], plane["n0"], volume, normalized_target, sampler, args, candidate.edge_term, delta)
     return loss.item(), coords
 
 
@@ -264,6 +322,12 @@ def main():
         args.output_name = os.path.splitext(os.path.basename(args.reference_path))[0]
         if args.loss == "semantic":
             args.output_name += "_semantic_nn"
+        if args.edge_weight:
+            args.output_name += f"_{args.loss}_edge{args.edge_weight:g}"
+            if args.edge_mode == "warped":
+                args.output_name += "_warped"
+        if args.lambda_b:
+            args.output_name += f"_bend{args.lambda_b:g}"
     coords_path = os.path.join(DATA_DIR, f"{args.output_name}_coords.npy")
     residual_path = os.path.join(DATA_DIR, f"{args.output_name}_residual.npy")
     baseline_path = os.path.join(DATA_DIR, f"{args.output_name}_baseline.npy")
@@ -298,7 +362,7 @@ def main():
             coords = sa.lift_to_3d(Pose.from_6dof(values), lambda q: sa.apply_affine(affine, q), (H, W))
             starts.append(torch.as_tensor(coords, dtype=torch.float32, device=device).permute(2, 0, 1)[None])
     elif args.init_guess:
-        path = args.initial_pose_path or initial_pose_path(args.reference_path, args.normal_sign, args.row_sign)
+        path = args.initial_pose_path or initial_pose_path(args.reference_path, args.normal_sign, args.row_sign, fft_options(args))
         if args.initial_pose_path is None and not path.exists():
             hint = optional_init_xyz(args.init_x, args.init_y, args.init_z, vol_shape[2])
             write_initial_pose(path, vol_np, ref_np, hint, **search_options_from_args(args))
@@ -345,6 +409,11 @@ def main():
     else:
         train_volume = vol_full_t
         target_full = target_tensor(ref_np, 0.0, device)
+    if args.edge_weight:
+        import edge_mind
+        print(f"Edge MIND weight={args.edge_weight}, stride={args.edge_stride}")
+        prepare_edges = edge_mind.prepare_warped if args.edge_mode == "warped" else edge_mind.prepare
+        prepare_edges(ref_np, vol_full_t, st, active, args.edge_stride)
     budget = args.alt_iters * args.epochs_per_alt
     interval = Fraction(str(args.screen_fraction)) * budget
     candidate_count = len(active)
@@ -355,6 +424,7 @@ def main():
     winning_rank = None
     winning_loss = math.inf
     current_coords = None
+    traces = []
 
     for alt_idx in range(args.alt_iters):
         sigma = scheduled_sigma(alt_idx, args.alt_iters, args.sigma_start)
@@ -375,8 +445,14 @@ def main():
         for epoch_idx in range(args.epochs_per_alt):
             step = alt_idx * args.epochs_per_alt + epoch_idx + 1
             for cand in active:
-                coords = cand.coords(grid_batch, scale_factor)
-                loss = objective(coords, cand.baseline, cand.normal, vol_t, target_t, st, args)
+                delta = cand.displacement(grid_batch, scale_factor)
+                coords = cand.initial + delta
+                trace = None
+                if args.trace_every and ((step-1) % args.trace_every == 0 or step == budget):
+                    trace = dict(step=step-1, rank=cand.rank, params=list(cand.network.parameters()))
+                    traces.append(trace)
+                loss = objective(coords, cand.baseline, cand.normal, vol_t, target_t, st, args,
+                                 cand.edge_term, delta, trace)
                 cand.optimizer.zero_grad()
                 loss.backward()
                 cand.optimizer.step()
@@ -387,6 +463,12 @@ def main():
             prune = (len(active) > 1 and step < budget and
                      step // interval > (step - 1) // interval)
             monitor = args.patience > 0 and step % args.check_every == 0
+            if args.save_stages and (prune or epoch_idx + 1 == args.epochs_per_alt):
+                with torch.no_grad():
+                    for cand in active:
+                        snapshot = cand.coords(grid_batch, scale_factor)[0].permute(1, 2, 0)
+                        name = f"{args.output_name}_rank{cand.rank}_step{step}.npy"
+                        np.save(os.path.join(DATA_DIR, name), snapshot.cpu().numpy())
             if not (prune or monitor or step == budget):
                 continue
 
@@ -447,10 +529,18 @@ def main():
     warped_pose_np = warped_pose_only.squeeze().detach().cpu().numpy()
     warped_np = warped_final.squeeze().detach().cpu().numpy()
 
+    if traces:
+        import csv
+        with open(os.path.join(DATA_DIR, args.output_name+"_trace.csv"), "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(traces[0]))
+            writer.writeheader()
+            writer.writerows(traces)
     np.save(coords_path, coords_np)
     np.save(residual_path, residual_np)
     np.save(baseline_path, baseline_np)
     save_plane_npz(plane_path, final_plane, init_xyz, loss_type=args.loss,
+                   edge_weight=args.edge_weight, edge_stride=args.edge_stride, edge_mode=args.edge_mode,
+                   lambda_b=args.lambda_b, lambda_J=args.lambda_J, jac_eps=args.jac_eps,
                    configured_lambda_v=args.lambda_v, effective_lambda_v=effective_lambda_v,
                    selected_rank=winning_rank,
                    screen_steps=np.asarray(screen_steps, dtype=int),

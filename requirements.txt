@@ -1,0 +1,9 @@
+anndata
+h5py
+matplotlib
+numpy
+pandas
+scikit-image>=0.26
+scipy
+tifffile
+torch

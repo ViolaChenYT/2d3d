@@ -15,7 +15,7 @@ import rough_align_xenium_to_volume as ra
 
 BASE_DIR = Path(__file__).resolve().parent
 TRAIN_DIR = BASE_DIR.parent / "0415-test0"
-DEFAULT_VOLUME_PATH = Path("/Users/yc1709/Documents/2d3d/3d_bee_brains/Z1224-18TF_Segmentation-Interpolated.tif")
+DEFAULT_VOLUME_PATH = BASE_DIR.parents[1] / "3d_bee_brains" / "Z1224-18TF_Segmentation-Interpolated.tif"
 DEFAULT_REFERENCE_PATH = BASE_DIR / "data" / "0040243-3B-avg-rough-aligned-z500.npy"
 DEFAULT_OUTPUT_NAME = "xenium_0040243_3B"
 DEFAULT_Z_INDEX = 500

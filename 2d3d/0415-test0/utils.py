@@ -201,13 +201,12 @@ class SpatialTransformerCoords3D(nn.Module):
         return (out, phi) if return_phi else out
 
 
-def neg_Jdet_loss(coords, ref_normal=(0.0, 0.0, 1.0), eps=0.5):
+def oriented_area(coords, ref_normal=(0.0, 0.0, 1.0)):
     """
-    Penalise local foldovers of an absolute 2D sampling surface in 3D.
+    Signed projected area of each forward-difference cell.
 
     coords      : (N, 3, H, W) absolute voxel coordinates
     ref_normal  : length-3 reference normal n0
-    eps         : hinge threshold on the oriented area term
     """
     if coords.ndim != 4 or coords.shape[1] != 3:
         raise ValueError(f"Expected coords shape (N, 3, H, W), got {tuple(coords.shape)}")
@@ -221,10 +220,26 @@ def neg_Jdet_loss(coords, ref_normal=(0.0, 0.0, 1.0), eps=0.5):
 
     ref_normal = torch.as_tensor(ref_normal, device=coords.device, dtype=coords.dtype)
     ref_normal = ref_normal / ref_normal.norm().clamp_min(1e-8)
-    oriented_det = torch.sum(normals * ref_normal.view(1, 1, 1, 3), dim=-1)
+    return torch.sum(normals * ref_normal.view(1, 1, 1, 3), dim=-1)
+
+
+def neg_Jdet_loss(coords, ref_normal=(0.0, 0.0, 1.0), eps=0.5):
+    """Quadratic hinge on oriented areas below eps."""
+    oriented_det = oriented_area(coords, ref_normal)
     return torch.mean(F.relu(float(eps) - oriented_det) ** 2)
 
 
 def magnitude_loss(field):
     """Mean squared magnitude of a residual field. field: (N, 3, H, W)."""
     return torch.mean(field ** 2)
+
+
+def bending_map(field):
+    """Hessian Frobenius norm squared, summed over components on unit grid interiors."""
+    if field.ndim != 4 or min(field.shape[-2:]) < 3:
+        raise ValueError("Expected a (batch, channels, H, W) field with H,W >= 3")
+    rr = field.diff(n=2, dim=2)[:, :, :, 1:-1]
+    cc = field.diff(n=2, dim=3)[:, :, 1:-1, :]
+    rc = (field[:, :, 2:, 2:] - field[:, :, 2:, :-2]
+          - field[:, :, :-2, 2:] + field[:, :, :-2, :-2]) / 4
+    return (rr.square() + cc.square() + 2 * rc.square()).sum(1)
