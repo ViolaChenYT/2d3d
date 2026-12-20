@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 from scipy.ndimage import distance_transform_edt
 from MIND import mind_descriptor_2d_multichannel
-from semantic_align import Params, ct_edges, xenium_response, suppress_ridges, threshold_ridges
+from edge_detection import Params, ct_edges, xenium_response, suppress_ridges, threshold_ridges
 
 
 def edge_params():
@@ -152,7 +152,7 @@ class WarpedMind:
 
 @torch.no_grad()
 def prepare_warped(ref, volume, sampler, candidates, stride):
-    """Freeze Xenium and scalar CT contrast calibration, never a CT feature map."""
+    """Adapt edgeMIND loss to warped surface"""
     if not 2 <= stride <= 16:
         raise ValueError('Warped edge MIND requires a stride from 2 to 16')
     params = edge_params()

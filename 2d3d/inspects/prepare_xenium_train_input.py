@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare cropped/downsampled 0415 train inputs for one rough-aligned Xenium slice."""
+"""Prepare cropped/downsampled 0415 train inputs for one rough-aligned Xenium slice. by Dr Hongyu Zheng"""
 
 from __future__ import annotations
 

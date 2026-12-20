@@ -75,7 +75,7 @@ DEFAULT_LAMBDA_J = 2.5
 DEFAULT_LAMBDA_V = 0.0005
 DEFAULT_JAC_EPS = 0.5
 DEFAULT_DEVICE = "auto"
-DEFAULT_INIT_GUESS = False
+DEFAULT_INIT_GUESS = True  # Normal-based silhouette search followed by two local FFT rounds.
 DEFAULT_LOG_EVERY = 100
 DEFAULT_SCREEN_FRACTION = 0.2
 DEFAULT_CHECK_EVERY = 10
@@ -97,7 +97,7 @@ def parse_args():
                    help="Initial plane depth coordinate")
     p.add_argument("--init_guess", nargs="?", const="true", default=str(DEFAULT_INIT_GUESS).lower(),
                    type=str.lower, choices=("true", "false"),
-                   help="Load the reference's initial pose, estimating it first if missing")
+                   help="Load or estimate the pose by default. Use false to start from --init_x/y/z directly")
     p.add_argument("--alt_iters", default=DEFAULT_ALT_ITERS, type=int,
                    help="Number of alternating rigid-fit / residual-training blocks")
     p.add_argument("--epochs_per_alt", default=DEFAULT_EPOCHS_PER_ALT, type=int,
@@ -152,7 +152,8 @@ def parse_args():
         p.error("Use edge_weight in [0,1] and positive edge_stride")
     if args.edge_weight and args.loss == "semantic":
         p.error("Edge MIND requires a raw image volume, use mind or mse")
-    args.init_guess = args.init_guess == "true" or args.initial_pose_path is not None or args.fft or args.fft_wide
+    # FFT is enabled by default, so it must not override an explicit manual start.
+    args.init_guess = args.init_guess == "true" or args.initial_pose_path is not None
     if args.loss == "semantic":
         if not args.semantic_prefix or args.initial_pose_path or args.normal_sign or args.row_sign:
             p.error("Semantic training uses --semantic_prefix with its own saved affine starts")
@@ -233,7 +234,7 @@ class Candidate:
 
 
 def semantic_dice(target, sampled):
-    # Same class compatibility as semantic_align.soft_dice with default weights.
+    # Neuropil and layers count as compatible classes.
     tissue, neuropil, bodies, layers = sampled.unbind(1)
     compatible = torch.stack([tissue, neuropil + layers, bodies, neuropil + layers], dim=1)
     mass = target.sum((2, 3))
@@ -350,7 +351,7 @@ def main():
     if (args.normal_sign or args.row_sign) and not args.init_guess:
         raise ValueError("Pose search constraints require --init_guess true or --initial_pose_path")
     if args.loss == "semantic":
-        import semantic_align as sa
+        from edge_detection import apply_affine, lift_to_3d
         with np.load(args.semantic_prefix + "_starts.npz") as prepared:
             if tuple(prepared["shape"]) != vol_shape or prepared["target"].shape != (4, H, W):
                 raise ValueError("Semantic maps do not match input dimensions")
@@ -359,7 +360,7 @@ def main():
             target_full = torch.from_numpy(prepared["target"])[None].to(device)
         starts = []
         for values, affine in zip(poses, affines, strict=True):
-            coords = sa.lift_to_3d(Pose.from_6dof(values), lambda q: sa.apply_affine(affine, q), (H, W))
+            coords = lift_to_3d(Pose.from_6dof(values), lambda q: apply_affine(affine, q), (H, W))
             starts.append(torch.as_tensor(coords, dtype=torch.float32, device=device).permute(2, 0, 1)[None])
     elif args.init_guess:
         path = args.initial_pose_path or initial_pose_path(args.reference_path, args.normal_sign, args.row_sign, fft_options(args))

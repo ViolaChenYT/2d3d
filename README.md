@@ -1,4 +1,5 @@
 # Xenium to microCT registration
+(written by Gen AI)
 
 Use Python 3.12. From the repository root, install the dependencies and run the
 tests. These include a small synthetic registration that needs no external data.

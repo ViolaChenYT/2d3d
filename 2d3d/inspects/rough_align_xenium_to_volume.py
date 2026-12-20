@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Roughly align downsampled Xenium average images to a volume z-slice."""
+"""Roughly align downsampled Xenium average images to a volume z-slice. modified from Dr Hongyu Zheng
+    Original mask alignment was between microCT silhouette and Xenium mask (without filling internal holes)
+"""
 
 from __future__ import annotations
 

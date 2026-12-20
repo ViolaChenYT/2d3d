@@ -1,5 +1,5 @@
 """
-network.py  -  Residual coordinate field MLP: 2-in, 3-out.
+network.py  -  Residual coordinate field MLP: 2-in, 3-out. from Hongyu Zheng
 """
 
 import torch

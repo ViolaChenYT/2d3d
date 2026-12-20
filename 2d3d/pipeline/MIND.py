@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 from typing import Iterable, Optional, Tuple
 
+# From Hongyu Zheng
 # -------------------------------
 # Helpers
 # -------------------------------

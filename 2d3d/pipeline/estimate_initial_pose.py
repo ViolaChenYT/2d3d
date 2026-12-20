@@ -1,6 +1,6 @@
-"""Estimate and save the rigid cutting plane for a volume/reference pair."""
+"""Estimate a rigid plane using normal-based silhouette matching followed by two local FFT rounds by default."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import argparse
 import os
 import tempfile
@@ -232,8 +232,7 @@ def resample_volume_for_normal(vol, frame, spacing, *, pooled_volume=None):
         depths = t[start:start + slab]
         pts = plane[None] + depths[:, None, None, None] * n
         grid = 2 * (pts + 0.5) / (spacing * pooled) - 1
-        sampled = F.grid_sample(v, grid[..., [1, 0, 2]][None], padding_mode="border",
-                                align_corners=False)[0, 0]
+        sampled = F.grid_sample(v, grid[..., [1, 0, 2]][None], padding_mode="border", align_corners=False)[0, 0]
         inside = ((pts >= 0) & (pts <= shape - 1)).all(dim=-1)
         stack[start:start + slab] = sampled.masked_fill(~inside, 0)
     return stack
@@ -272,22 +271,19 @@ def prefilter(vol_clean: torch.Tensor, thr: float, slice_mask: np.ndarray,
     if not slice_area or top_k <= 0:
         return []
     # Striding an even-sized image can move its central pixel coordinate.
-    center_offset = ((np.asarray(slice_mask.shape) - 1) / spacing
-                     - (np.asarray(small.shape) - 1)) / 2
+    center_offset = ((np.asarray(slice_mask.shape) - 1) / spacing - (np.asarray(small.shape) - 1)) / 2
     cands = []
     pooled = _prefilter_pool(torch.as_tensor(vol_clean).detach().float(), spacing)
-    for ni, normal in enumerate(normals):
+    for ni, normal in enumerate(normals): # for each normal
         frame = frame_from_normal(normal)
+        # get the stack of parallel slices perpendicular to the normal
         stack = resample_volume_for_normal(vol_clean, frame, spacing, pooled_volume=pooled).cpu().numpy()
         for k, section in enumerate(stack):
-            if not (section > thr).any():
-                continue
+            if not (section > thr).any(): continue
             mask = section_mask(section, thr)
-            if abs(mask.sum() - slice_area) > area_tol * slice_area:
-                continue
+            if abs(mask.sum() - slice_area) > area_tol * slice_area: continue
             fit = silhouette_align(small, mask, frame=frame, normal_sign=normal_sign, row_sign=row_sign)
-            if fit is None:
-                continue
+            if fit is None: continue
             c, s = np.cos(fit["theta"]), np.sin(fit["theta"])
             offset = center_offset.copy()
             if fit["mirror"]:
@@ -297,11 +293,9 @@ def prefilter(vol_clean: torch.Tensor, thr: float, slice_mask: np.ndarray,
                               pose6d=pose_from_section(frame, spacing, len(stack), k, fit, vol_clean.shape)))
     kept = []
     for cand in sorted(cands, key=lambda c: c["score"], reverse=True):
-        if all(cand["normal_index"] != other["normal_index"]
-               or abs(cand["k"] - other["k"]) > nms_dz for other in kept):
+        if all(cand["normal_index"] != other["normal_index"] or abs(cand["k"] - other["k"]) > nms_dz for other in kept):
             kept.append(cand)
-            if len(kept) == top_k:
-                break
+            if len(kept) == top_k: break
     return kept
 
 # ------------------------------- Stage 2: FFT score in-plane shift -----------------
@@ -312,20 +306,28 @@ class FFTConfig:
     shift: int = 8
     depth: int = 3
     angle: float = 8.
-    levels: int = 3
+    levels: int = 2  # Count FFT rounds only. The default schedule is prefilter L0, FFT L1 and L2.
     beam: int = 4
     wide: bool = False
     tilts: tuple = DEFAULT_TILTS
     normal_sign: int = 0
     row_sign: int = 0
-
     diagonal: bool = False
+    fine_shift: int = 4
+    num_angles: int = 5
+    peaks_per_query: int = 3
+    nms_radius: int = 2
 
     def __post_init__(self):
-        if not (0 <= self.dice_weight <= 1 and 0 < self.min_overlap <= 1
-                and min(self.shift,self.depth) >= 0 and 0 <= self.angle <= 90
-                and self.levels >= 1 and self.beam >= 1):
-            raise ValueError('Invalid FFT weights, windows or search sizes')
+        if not (0 <= self.dice_weight <= 1 and 0 < self.min_overlap <= 1):
+            raise ValueError("Invalid Dice weight or minimum overlap")
+        if min(self.shift, self.depth, self.fine_shift, self.nms_radius) < 0 or not 0 <= self.angle <= 90:
+            raise ValueError("Invalid FFT search window")
+        if min(self.num_angles, self.peaks_per_query, self.levels, self.beam) < 1:
+            raise ValueError("FFT counts must be positive")
+
+
+DEFAULT_FFT = FFTConfig()
 
 
 def fft_pad_shape(vol_hw, slice_hw):
@@ -334,94 +336,132 @@ def fft_pad_shape(vol_hw, slice_hw):
     return tuple(next_fast_len(a+b-1,real=True) for a,b in zip(vol_hw,slice_hw))
 
 
-def precompute_volume_ffts(vol_desc, inside, vol_mask, pad_hw):
-    """Cache transforms of a stack of parallel planes for all query angles."""
+def precompute_volume_ffts(descriptors, support, tissue, fft_shape):
     def fft(x):
-        return torch.fft.rfft2(x.float(),s=pad_hw)
-    desc = vol_desc*inside[:,None]
-    return dict(desc=fft(desc),sq=fft(desc.square().sum(1)),mask=fft(vol_mask),
-                mask_area=vol_mask.sum((-2,-1)),**{'in':fft(inside)})
+        return torch.fft.rfft2(x.float(), s=fft_shape)
+
+    desc = descriptors * support[:, None]
+    return dict(
+        desc_fft=fft(desc),
+        energy_fft=fft(desc.square().sum(dim=1)),
+        tissue_fft=fft(tissue),
+        support_fft=fft(support),
+        tissue_area=tissue.sum((-2, -1)),
+    )
 
 
-def fft_scores(F, slice_desc, slice_mask, pad_hw, out_hw, cfg):
-    """Masked MIND similarity and Dice for every valid query top-left position."""
-    def corr(x):
-        return torch.fft.irfft2(x,s=pad_hw)[...,:out_hw[0],:out_hw[1]]
-    mask = slice_mask.float()
+def fft_scores(cache, desc, query_mask, fft_shape, cfg):
+    """Return similarity indexed by (depth, row offset, column offset)."""
+    size = 2 * cfg.shift + 1
+
+    def corr(product):
+        # Each result is the top-left position of the Xenium query in the CT slab.
+        return torch.fft.irfft2(product, s=fft_shape)[..., :size, :size]
+
+    mask = query_mask.float()
     area = mask.sum()
     if not area:
-        raise ValueError('Empty FFT query mask')
-    fm = torch.fft.rfft2(mask,s=pad_hw).conj()
-    fs = torch.fft.rfft2(slice_desc*mask,s=pad_hw).conj()
-    cross = corr((F['desc']*fs).sum(1))
-    ssd = (slice_desc.square()*mask).sum()-2*cross+corr(F['sq']*fm)
-    mind = (1-ssd/(area*len(slice_desc))).clamp(0,1)
-    # Masks are binary. Rounding removes FFT noise at exact overlap cutoffs.
-    overlap = corr(F['in']*fm).round().clamp_min(0)
-    inter = corr(F['mask']*fm).round().clamp_min(0)
-    dice = 2*inter/(area+F['mask_area'][:,None,None])
-    score = (1-cfg.dice_weight)*mind + cfg.dice_weight*dice
-    return score.masked_fill(overlap < cfg.min_overlap*area,-torch.inf)
+        raise ValueError("Empty FFT query mask")
+    mask_fft = torch.fft.rfft2(mask, s=fft_shape).conj()
+    query_fft = torch.fft.rfft2(desc * mask, s=fft_shape).conj()
+
+    # Masked MIND SSD = query energy - 2 <CT, query> + CT energy.
+    query_energy = (desc.square() * mask).sum()
+    cross_term = corr((cache["desc_fft"] * query_fft).sum(dim=1))
+    volume_energy = corr(cache["energy_fft"] * mask_fft)
+    ssd = query_energy - 2 * cross_term + volume_energy
+    mind_score = (1 - ssd / (area * desc.shape[0])).clamp(0, 1)
+
+    # Binary pixel counts are integral. Round away FFT noise at the cutoff.
+    intersection = corr(cache["tissue_fft"] * mask_fft).round().clamp_min(0)
+    dice_score = 2 * intersection / (area + cache["tissue_area"][:, None, None])
+    score = (1 - cfg.dice_weight) * mind_score + cfg.dice_weight * dice_score
+
+    # Support counts all in-bounds pixels, including background.
+    valid_area = corr(cache["support_fft"] * mask_fft).round().clamp_min(0)
+    return score.masked_fill(valid_area < cfg.min_overlap * area, -torch.inf)
 
 
-def peaks_from_scores(scores, top_n, window=None):
-    """3D peak suppression within an optional (z, row, col, dz, ds) box."""
-    start = [0,0,0]
+def peaks_from_scores(scores, top_n, window=None, *, radius=2):
+    """Return separated (depth, row, col, score) peaks in descending order."""
+    start = (0, 0, 0)
     if window is not None:
-        z,i,j,d,s = window
-        start = [max(0,a-b) for a,b in zip((z,i,j),(d,s,s))]
-        scores = scores[start[0]:max(0,z+d+1),start[1]:max(0,i+s+1),start[2]:max(0,j+s+1)]
-    if not scores.numel() or top_n<=0:
+        depth, row, col, depth_radius, shift_radius = window
+        center = (depth, row, col)
+        radii = (depth_radius, shift_radius, shift_radius)
+        start = tuple(max(0, x - r) for x, r in zip(center, radii))
+        stop = tuple(max(0, x + r + 1) for x, r in zip(center, radii))
+        scores = scores[tuple(map(slice, start, stop))]
+    if not scores.numel() or top_n <= 0:
         return []
-    maxima = F.max_pool3d(scores[None,None],5,stride=1,padding=2)[0,0]
-    ids = torch.nonzero(torch.isfinite(scores)&(scores==maxima))
-    vals = scores[tuple(ids.T)]
+
+    maxima = F.max_pool3d(scores[None, None], 2 * radius + 1, stride=1, padding=radius)[0, 0]
+    indices = torch.nonzero(torch.isfinite(scores) & (scores == maxima))
+    values = scores[tuple(indices.T)]
     peaks = []
-    for idx in vals.argsort(descending=True,stable=True).tolist():
-        p = ids[idx].tolist()
-        if all(max(abs(x+y-z) for x,y,z in zip(p,start,q))>2 for q in peaks):
-            peaks.append((*[x+y for x,y in zip(p,start)],float(vals[idx])))
-            if len(peaks)==top_n:
-                break
+    for idx in values.argsort(descending=True, stable=True).tolist():
+        point = tuple(x + offset for x, offset in zip(indices[idx].tolist(), start))
+        # Adjacent equal maxima can survive pooling on a plateau.
+        if any(max(abs(x - y) for x, y in zip(point, peak)) <= radius for peak in peaks):
+            continue
+        peaks.append((*point, float(values[idx])))
+        if len(peaks) == top_n:
+            break
     return peaks
 
 
-def _fft_queries(image, mask, stride, angles, flips=False):
-    """Rotate about the true reference center, retaining the full canvas."""
-    from MIND import mind_descriptor_2d_multichannel
-    center = (np.array(mask.shape)-1)/2
-    matrices = [Rotation.from_euler('z',a,degrees=True).as_matrix() for a in angles]
+def _query_rotations(angles, flips):
+    rotations = [Rotation.from_euler("z", angle, degrees=True).as_matrix() for angle in angles]
     if flips:
-        matrices = [r@np.diag([a,b,a*b]) for r in matrices for a in (1,-1) for b in (1,-1)]
-    half = np.ceil(np.max([abs(r[:2,:2])@center for r in matrices],axis=0)/stride).astype(int)
-    shape = tuple(2*half+1)
-    blurred = ndimage.gaussian_filter(image.astype('f'),.4*stride)
-    for r in matrices:
-        mat = stride*r[:2,:2].T
-        def warp(x,order):
-            return affine_transform(x,mat,offset=center-mat@half,output_shape=shape,order=order)
-        m = torch.from_numpy(warp(mask,0))
-        if m.any():
-            q = torch.from_numpy(warp(blurred,1))
-            yield r, mind_descriptor_2d_multichannel(q)[0],m
+        rotations = [r @ np.diag([a, b, a * b]) for r in rotations
+                     for a in (1, -1) for b in (1, -1)]
+    return rotations
 
 
-def _fft_slab(pooled, original_shape, stride, center, frame, hw, dz, threshold):
-    """Sample only the nearby depths, with explicit support in original voxels."""
+def _fft_queries(image, mask, stride, angles, flips=False):
+    """Rotate about the reference center on a canvas shared by all angles."""
     from MIND import mind_descriptor_2d_multichannel
-    origin = plane_coords(hw,center,stride*frame)
-    planes,inside,masks = [],[],[]
-    for k in range(-dz,dz+1):
-        xyz = origin + k*stride*frame[:,2]
-        valid = ((xyz>=0)&(xyz<=np.asarray(original_shape)-1)).all(axis=-1)
-        image = map_coordinates(pooled, np.moveaxis((xyz+.5)/stride-.5,-1,0),
-                                order=1,mode='nearest')
+
+    center = (np.array(mask.shape) - 1) / 2
+    rotations = _query_rotations(angles, flips)
+    extents = [abs(r[:2, :2]) @ center for r in rotations]
+    half = np.ceil(np.max(extents, axis=0) / stride).astype(int)
+    shape = tuple(2 * half + 1)
+    blurred = ndimage.gaussian_filter(image.astype("f"), .4 * stride)
+    for rotation in rotations:
+        matrix = stride * rotation[:2, :2].T
+        offset = center - matrix @ half
+
+        def warp(x, order):
+            return torch.from_numpy(affine_transform(
+                x, matrix, offset=offset, output_shape=shape, order=order))
+
+        query_mask = warp(mask, 0)
+        if query_mask.any():
+            descriptors = mind_descriptor_2d_multichannel(warp(blurred, 1))[0]
+            yield rotation, descriptors, query_mask
+
+
+def _fft_slab(pooled, original_shape, stride, center, frame, slab_shape, depth_radius, threshold):
+    """Sample parallel planes along the frame normal in original voxel units."""
+    from MIND import mind_descriptor_2d_multichannel
+
+    origin = plane_coords(slab_shape, center, stride * frame)
+    planes, support, tissue = [], [], []
+    for depth in range(-depth_radius, depth_radius + 1):
+        xyz = origin + depth * stride * frame[:, 2]
+        valid = ((xyz >= 0) & (xyz <= np.asarray(original_shape) - 1)).all(axis=-1)
+        # Pooled voxel i is centered at (i + .5) * stride - .5.
+        coords = np.moveaxis((xyz + .5) / stride - .5, -1, 0)
+        image = map_coordinates(pooled, coords, order=1, mode="nearest")
         image[~valid] = 0
         planes.append(image)
-        inside.append(valid)
-        masks.append(section_mask(image,threshold)&valid)
-    desc = mind_descriptor_2d_multichannel(torch.from_numpy(np.stack(planes))[:,None])
-    return desc,torch.from_numpy(np.stack(inside)),torch.from_numpy(np.stack(masks))
+        support.append(valid)
+        tissue.append(section_mask(image, threshold) & valid)
+
+    images = torch.from_numpy(np.stack(planes))[:, None]
+    descriptors = mind_descriptor_2d_multichannel(images)
+    return descriptors, torch.from_numpy(np.stack(support)), torch.from_numpy(np.stack(tissue))
 
 
 def _distinct_poses(hits, limit, distance, degrees):
@@ -436,81 +476,116 @@ def _distinct_poses(hits, limit, distance, degrees):
     return [h for h,_ in kept]
 
 
+def _peak_to_pose(peak, seed: Pose, frame, axes, stride, shift_radius, depth_radius):
+    """Convert a score-map index to the original volume's (row, col, depth) coordinates."""
+    depth, row, col, _ = peak
+    local_shift = np.array([row - shift_radius, col - shift_radius, depth - depth_radius])
+    # Translation follows the slab frame. Only orientation includes the query rotation.
+    center = seed.center + stride * (frame @ local_shift)
+    return Pose(center, Rotation.from_matrix(axes))
+
+
+def _peak_iou(peak, tissue, tissue_area, query_mask):
+    depth, row, col, _ = peak
+    height, width = query_mask.shape
+    patch = tissue[depth, row:row + height, col:col + width]
+    intersection = (patch & query_mask).sum().item()
+    union = query_mask.sum().item() + tissue_area[depth].item() - intersection
+    return intersection / union
+
+
+def _search_level(volume, threshold, queries, seeds, stride, tilts, cfg):
+    pooled = F.avg_pool3d(torch.as_tensor(volume, dtype=torch.float32)[None, None],
+                          stride, stride, ceil_mode=True)[0, 0].numpy()
+    query_shape = queries[0][-1].shape
+    slab_shape = tuple(size + 2 * cfg.shift for size in query_shape)
+    if cfg.wide:
+        # Only valid results are read, so cyclic wrap cannot affect this crop.
+        from scipy.fft import next_fast_len
+        fft_shape = tuple(next_fast_len(size, real=True) for size in slab_shape)
+    else:
+        fft_shape = fft_pad_shape(slab_shape, query_shape)
+
+    hits = []
+    for parent, seed in enumerate(seeds, 1):
+        pose = Pose.from_6dof(seed["pose6d"])
+        for tilt in tilts:
+            frame = (pose.rotation * Rotation.from_euler("xy", tilt, degrees=True)).as_matrix()
+            depth_radius = cfg.depth
+            if cfg.wide:
+                # Project the volume half-extents onto the normal to cover all depths.
+                depth_radius = int(np.ceil(abs(frame[:, 2]) @ pose.center / stride))
+            descriptors, support, tissue = _fft_slab(pooled, volume.shape, stride, pose.center, frame, slab_shape, depth_radius, threshold)
+            cache = precompute_volume_ffts(descriptors, support, tissue, fft_shape)
+            for rotation, desc, query_mask in queries:
+                axes = frame @ rotation
+                if not orientation_matches(axes[2, 2], axes[0, 0], cfg.normal_sign, cfg.row_sign): continue
+                scores = fft_scores(cache, desc, query_mask, fft_shape, cfg)
+                for peak in peaks_from_scores(scores, cfg.peaks_per_query, radius=cfg.nms_radius):
+                    candidate = _peak_to_pose(peak, pose, frame, axes, stride, cfg.shift, depth_radius)
+                    iou = _peak_iou(peak, tissue, cache["tissue_area"], query_mask)
+                    hits.append(dict(score=peak[3], iou=iou, seed_rank=seed["seed_rank"], parent_rank=parent, pose6d=candidate.as_6dof()))
+    return hits
+
+
 @torch.no_grad()
 def fft_search(vol_clean, thr, slice_img, slice_mask, cands, spacing, cfg, *,
-               level_start=0, layer_weights=None, trace=None):
-    """Run cfg.levels passes starting at level_start, optionally recording the retained beams."""
-    from dataclasses import replace
+               level_start=None, layer_weights=None, trace=None):
+    """Refine prefilter with additional tilts, translation and in-plane shifts using FFT .
+    by default, layer 1 does a coarser grain search, and layer 2 refines it
+    """
+    if level_start is None:
+        level_start = 0 if cfg.wide else 1
     if level_start < 0 or (level_start and (cfg.wide or not cands)):
-        raise ValueError('Starting at a finer level requires a seeded search')
+        raise ValueError("Starting at a finer level requires a seeded search")
     if layer_weights is None:
         layer_weights = (cfg.dice_weight,) * cfg.levels
     if len(layer_weights) != cfg.levels or not all(0 <= w <= 1 for w in layer_weights):
-        raise ValueError('Provide one Dice weight in [0,1] per FFT pass')
+        raise ValueError("Provide one Dice weight in [0,1] per FFT pass")
+
     volume = np.asarray(vol_clean)
-    mask = np.asarray(slice_mask,dtype=bool)
+    mask = np.asarray(slice_mask, dtype=bool)
     image = np.asarray(slice_img)
-    if image.ndim==3:
+    if image.ndim == 3:
         image = image.mean(0)
-    seeds = [dict(c,seed_rank=i) for i,c in enumerate(cands,1)]
+
+    if cfg.wide: # coarse grid FFT with no prefilter candidates
+        center = (np.asarray(volume.shape) - 1) / 2
+        seeds = [dict(pose6d=Pose(center, Rotation.identity()).as_6dof(), seed_rank=0)]
+    else:
+        seeds = [dict(candidate, seed_rank=i) for i, candidate in enumerate(cands, 1)]
+
     for level, weight in enumerate(layer_weights, start=level_start):
-        scoring = replace(cfg, dice_weight=weight)
-        wide = cfg.wide and level==0
-        stride = max(1,round(spacing/2**level))
-        # Pooled voxel i is centered at (i + .5)*stride - .5.
-        pooled = F.avg_pool3d(torch.as_tensor(volume,dtype=torch.float32)[None,None],
-                              stride,stride,ceil_mode=True)[0,0].numpy()
-        angle = cfg.angle/2**level
-        angles = np.linspace(-angle,angle,5) if angle else [0.]
-        queries = list(_fft_queries(image,mask,stride,angles,wide))
-        if not queries:
-            raise ValueError('Reference mask vanished at FFT resolution')
-        hw = np.array(queries[0][2].shape)
-        ds = cfg.shift if level==0 else min(cfg.shift,4)
-        dz = cfg.depth
-        slab_hw = tuple(int(v) for v in hw+2*ds)
-        pad = fft_pad_shape(slab_hw,hw)
-        tilts = [(0,0)]
-        if wide:
-            center = (np.asarray(volume.shape)-1)/2
+        stride = max(1, round(spacing / 2**level))
+        angle = cfg.angle / 2**level
+        wide = cfg.wide and level == 0
+        shift = min(cfg.shift, cfg.fine_shift) if level else cfg.shift
+
+        tilts = [(0, 0)]
+        if wide: 
             knots = np.unique(cfg.tilts)
-            fine = np.r_[knots,(knots[1:]+knots[:-1])/2]
-            tilts = [(x,y) for x in fine for y in fine]
-            seeds = [dict(pose6d=Pose(center,Rotation.identity()).as_6dof(),seed_rank=0)]
-            # Only valid lags are read, so cyclic wrap cannot affect this crop.
-            from scipy.fft import next_fast_len
-            pad = tuple(next_fast_len(v,real=True) for v in slab_hw)
-        if level and angle:
-            tilts += [(angle,0),(-angle,0),(0,angle),(0,-angle)]
-            if cfg.diagonal:
-                tilts += [(x,y) for x in (-angle,angle) for y in (-angle,angle)]
-        hits = []
-        for parent,seed in enumerate(seeds,1):
-            p = Pose.from_6dof(seed['pose6d'])
-            for tilt in tilts:
-                frame = (p.rotation*Rotation.from_euler('xy',tilt,degrees=True)).as_matrix()
-                if wide:
-                    dz = int(np.ceil(abs(frame[:,2])@p.center/stride))
-                slab = _fft_slab(pooled,volume.shape,stride,p.center,frame,slab_hw,dz,thr)
-                cache = precompute_volume_ffts(*slab,pad)
-                for r,desc,m in queries:
-                    axes = frame@r
-                    if not orientation_matches(axes[2,2],axes[0,0],cfg.normal_sign,cfg.row_sign):
-                        continue
-                    scores = fft_scores(cache,desc,m,pad,(2*ds+1,)*2,scoring)
-                    for k,i,j,score in peaks_from_scores(scores,3):
-                        shift = np.array([i-ds,j-ds,k-dz])
-                        center = p.center + stride*(frame@shift)
-                        inter = (slab[2][k,i:i+hw[0],j:j+hw[1]] & m).sum().item()
-                        iou = inter/(m.sum().item()+cache['mask_area'][k].item()-inter)
-                        hits.append(dict(score=score,iou=iou,seed_rank=seed['seed_rank'],parent_rank=parent,
-                                         pose6d=Pose(center,Rotation.from_matrix(axes)).as_6dof()))
-        seeds = _distinct_poses(hits,cfg.beam,2*stride,angle/2+1e-6)
+            grid = np.r_[knots, (knots[1:] + knots[:-1]) / 2]
+            tilts = [(x, y) for x in grid for y in grid]
+        elif level and angle:
+            tilts.extend([(angle, 0), (-angle, 0), (0, angle), (0, -angle)])
+            if cfg.diagonal: # combined 2D tilt direction
+                tilts.extend((x, y) for x in (-angle, angle) for y in (-angle, angle))
+
+        angles = np.linspace(-angle, angle, cfg.num_angles) if angle and cfg.num_angles > 1 else [0.]
+        queries = list(_fft_queries(image, mask, stride, angles, wide))
+        if not queries:
+            raise ValueError("Reference mask vanished at FFT resolution")
+
+        level_cfg = replace(cfg, dice_weight=weight, wide=wide, shift=shift)
+        # search through each level
+        hits = _search_level(volume, thr, queries, seeds, stride, tilts, level_cfg)
+        seeds = _distinct_poses(hits, cfg.beam, 2 * stride, angle / 2 + 1e-6)
         if not seeds:
-            raise ValueError('No FFT candidate passed the support and orientation checks')
+            raise ValueError("No FFT candidate passed the support and orientation checks")
         if trace is not None:
-            trace.append(dict(level=level,stride=stride,dice_weight=weight,hits=seeds))
+            trace.append(dict(level=level, stride=stride, dice_weight=weight, hits=seeds))
     return seeds
+
 
 def prepared_reference_mask(reference_path):
     """Rebuild the rough-aligner's native Xenium mask on the prepared voxel grid."""
@@ -539,8 +614,13 @@ def prepared_reference_mask(reference_path):
 
 def initial_pose_candidates(volume, target, *, reference_mask=None, threshold=DEFAULT_THRESHOLD,
                             spacing=None, tilts=DEFAULT_TILTS, area_tol=DEFAULT_AREA_TOL,
-                            top_k=DEFAULT_TOP_K, normal_sign=0, row_sign=0, fft=None, normals=None):
-    """Score the prepared reference against the volume in their shared voxel units."""
+                            top_k=DEFAULT_TOP_K, normal_sign=0, row_sign=0, fft=DEFAULT_FFT, normals=None):
+    """Rank silhouette fits over plane normals, then refine with two local FFT rounds.
+
+    By default the tilt grid supplies the normals. Pass normals explicitly to
+    change the sampling, fft=None for silhouettes alone, or FFTConfig(wide=True)
+    to replace the normal prefilter with a global first FFT round.
+    """
     hw = reference_hw(target.shape)
     if volume.ndim != 3:
         raise ValueError("Expected a (rows, cols, depths) volume")
@@ -551,19 +631,20 @@ def initial_pose_candidates(volume, target, *, reference_mask=None, threshold=DE
         raise ValueError("Expected a nonempty tissue mask matching the prepared reference")
     if spacing is None:
         spacing = max(1, int(np.ceil(np.linalg.norm(np.asarray(volume.shape)-1) / DEFAULT_SEARCH_GRID_SIZE)))
-    if normals is None:
-        normals = [Rotation.from_euler("xy", (rx, ry), degrees=True).as_matrix()[:, 2]
-                   for rx in tilts for ry in tilts]
     if spacing < 1 or int(spacing) != spacing:
         raise ValueError("Expected a positive integer grid spacing")
     hits = []
     if not (fft and fft.wide):
+        # Level 0 selects candidate planes by silhouette IoU across normals and depths.
+        if normals is None:
+            normals = [Rotation.from_euler("xy", (rx, ry), degrees=True).as_matrix()[:, 2]
+                       for rx in tilts for ry in tilts]
         hits = prefilter(volume, threshold, reference_mask, spacing, normals,
                          area_tol=area_tol, top_k=top_k, normal_sign=normal_sign, row_sign=row_sign)
-    if not hits and not (fft and fft.wide):
-        raise ValueError("Prefilter found no matching sections; check the mask, threshold, spacing and area tolerance")
+        if not hits:
+            raise ValueError("Prefilter found no matching sections; check the mask, threshold, spacing and area tolerance")
     if fft is not None:
-        from dataclasses import replace
+        # Levels 1 and 2 refine these seeds at half and quarter spacing, both with local tilts.
         return fft_search(volume,threshold,target,reference_mask,hits,spacing,
                           replace(fft,normal_sign=normal_sign,row_sign=row_sign,tilts=tuple(tilts)))
     return hits
@@ -583,12 +664,19 @@ def add_orientation_arguments(parser):
 
 def add_prefilter_arguments(parser):
     add_orientation_arguments(parser)
-    parser.add_argument("--fft", action="store_true", help="Refine silhouette candidates with FFT MIND and Dice")
-    parser.add_argument("--fft_diagonal",action="store_true",help="Also test the four paired local tilts after the first FFT level")
-    parser.add_argument("--fft_wide",action="store_true",help="Search a tilt grid at all depths instead of prefilter seeds")
-    for name in ("dice_weight","min_overlap","shift","depth","angle","levels","beam"):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fft", action="store_true", default=True,
+                      help="Default schedule: normal prefilter at level 0, local FFT at levels 1 and 2")
+    mode.add_argument("--no-fft", dest="fft", action="store_false",
+                      help="Stop after normal-based silhouette matching")
+    mode.add_argument("--fft_wide", action="store_true",
+                      help="Skip silhouette matching and search all depths in the first FFT round")
+    parser.add_argument("--fft_diagonal",action="store_true",help="Also test four paired local tilts at levels 1 and above")
+    for name in ("dice_weight", "min_overlap", "shift", "depth", "angle", "levels", "beam",
+                 "fine_shift", "num_angles", "peaks_per_query", "nms_radius"):
         default = getattr(FFTConfig,name)
-        parser.add_argument("--fft_"+name, type=type(default), default=default)
+        help_text = "Number of FFT rounds, excluding the normal prefilter (default %(default)s)" if name == "levels" else None
+        parser.add_argument("--fft_"+name, type=type(default), default=default, help=help_text)
     parser.add_argument("--prefilter_spacing", type=int, help="Grid stride in voxels (default: automatic)")
     parser.add_argument("--prefilter_threshold", type=float, default=DEFAULT_THRESHOLD)
     parser.add_argument("--prefilter_tilts", nargs="+", type=float, default=DEFAULT_TILTS,
@@ -664,12 +752,15 @@ def sample_volume_at_pose(volume, pose: Pose, reference_shape):
     return sampled[:, :, 0]
 
 
-def initial_pose_path(reference_path, normal_sign=0, row_sign=0, fft=False):
+def initial_pose_path(reference_path, normal_sign=0, row_sign=0, fft=DEFAULT_FFT):
     suffix = f"_normal{normal_sign}_row{row_sign}" if normal_sign or row_sign else ""
     if fft:
         suffix += "_fft"
         if isinstance(fft, FFTConfig) and fft.wide:
             suffix += "_mind" if fft.dice_weight == 0 else "_wide"
+        if isinstance(fft, FFTConfig):
+            # Avoid reusing legacy FFT poses computed with a different number of rounds.
+            suffix += f"_levels{fft.levels}"
     return DATA_DIR / f"{Path(reference_path).stem}{suffix}_initial_pose.npz"
 
 
@@ -680,11 +771,13 @@ def write_initial_pose(path, volume, reference, init_xyz=None, **search_options)
     hits = initial_pose_candidates(volume, reference, **search_options)
     pose = hits[0]["pose6d"]
     extra = {}
-    if search_options.get("fft") is not None:
-        cfg = search_options["fft"]
+    cfg = search_options.get("fft", DEFAULT_FFT)
+    if cfg is not None:
         extra = dict(fft_diagonal=cfg.diagonal,tilts=search_options.get("tilts", DEFAULT_TILTS),fft_wide=cfg.wide,fft_dice_weight=cfg.dice_weight,fft_min_overlap=cfg.min_overlap,
                      fft_levels=cfg.levels,fft_beam=cfg.beam,fft_angle=cfg.angle,
                      fft_shift=cfg.shift,fft_depth=cfg.depth,
+                     fft_fine_shift=cfg.fine_shift, fft_num_angles=cfg.num_angles,
+                     fft_peaks_per_query=cfg.peaks_per_query, fft_nms_radius=cfg.nms_radius,
                      candidate_fft_scores=np.array([h["score"] for h in hits]),
                      seed_ranks=np.array([h["seed_rank"] for h in hits]))
     method = "FFT" if extra else "silhouette"

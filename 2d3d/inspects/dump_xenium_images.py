@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect Xenium AnnData image payloads and save PNG quicklook figures."""
+"""Inspect Xenium AnnData image payloads and save PNG quicklook figures. by Dr Hongyu Zheng"""
 
 from __future__ import annotations
 

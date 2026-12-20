@@ -1,4 +1,4 @@
-"""Exercise pose search, deformation and scoring without the study data."""
+"""Exercise pose search, deformation and scoring without the study data. by genAI"""
 import unittest
 from types import SimpleNamespace
 

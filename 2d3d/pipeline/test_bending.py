@@ -1,4 +1,4 @@
-"""Analytic checks for the finite-difference regularizer and orientation barrier."""
+"""Analytic checks for the finite-difference regularizer and orientation barrier. by genAI"""
 import unittest
 import torch
 from utils import bending_map, oriented_area, neg_Jdet_loss

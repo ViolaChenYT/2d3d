@@ -1,4 +1,6 @@
-"""Evaluate full-resolution predicted surfaces without reading optimizer state."""
+"""Evaluate full-resolution predicted surfaces without reading optimizer state.
+written by genAI, prompt something along the line of: I want to evaluate the predicted coordinates of the annotated points, and predicted coordinates of the annotated curves, with the annotated ground truth coordinates. compute other metrics if appropriate
+"""
 import argparse
 from pathlib import Path
 import numpy as np
@@ -12,7 +14,7 @@ from run_benchmark import field_tensor
 from estimate_initial_pose import Pose, plane_coords
 from scipy.spatial import cKDTree
 import edge_mind as em
-from semantic_align import xenium_edges,ct_edges
+from edge_detection import xenium_edges,ct_edges
 from edge_mind import edge_params
 from utils import fit_rigid_plane_to_coords,oriented_area,bending_map
 

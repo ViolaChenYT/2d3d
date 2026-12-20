@@ -1,4 +1,4 @@
-"""Fixed-start registration benchmark, with the FFT4 MJB objective."""
+"""written by gen AI"""
 import argparse
 import json
 import time
